@@ -1,0 +1,5 @@
+*.sh
+logs_testes_rag_full/
+*.out
+reqs.txt
+HPO_/

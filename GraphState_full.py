@@ -135,7 +135,7 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama.embeddings import OllamaEmbeddings
 from ragas.embeddings.base import LangchainEmbeddingsWrapper
 from extract_functions import _internal_extract_resposta_gemma, _internal_extract_resposta_llama, _internal_extrair_descricao, _internal_extract_resposta_gemma_2
-from prompts import PROMPT_ANSWER,PROMPT_GRADER_MMR,PROMPT_FALLBACK,PROMPT_ANSWER_FAULT,PROMPT_ANSWER_WITHOUT_HISTORY,PROMPT_AVALIAR_CONTEXTO,PROMPT_GRADER,PROMPT_RESUMO_HISTORICO,PROMPT_REVIEW,PROMPTS_EXPANSAO
+from prompts import PROMPT_ANSWER,PROMPT_GRADER_MMR,PROMPT_FALLBACK,PROMPT_ANSWER_FAULT,PROMPT_ANSWER_WITHOUT_HISTORY,PROMPT_AVALIAR_CONTEXTO,PROMPT_GRADER,PROMPT_RESUMO_HISTORICO,PROMPT_REVIEW,PROMPTS_EXPANSAO,MENSAGEM_RECUSA
 import httpx
 # from ragas.metrics import DiscreteMetric
 # from ragas.dataset_schema import SingleTurnSample
@@ -157,6 +157,8 @@ class GraphState(BaseModel):
     sub_queries_str : List[str] = Field(default_factory=list)
     gen_lock: bool = False
     docs_avaliados: List[Tuple[Document, float]] = Field(default_factory=list)
+    # True quando nenhum documento foi aprovado e a resposta é MENSAGEM_RECUSA
+    recusa: bool = False
 
 
 
@@ -1196,32 +1198,20 @@ def decide_to_generate(state: GraphState) -> str:
 
 @monitor_recursos
 def gen_answer_fault(state: GraphState):
+    recusa = False
     if state.answer=="":
-        model_id = state.model_id
-        chat = get_model_from_cache(model_id)
-
-        question = state.question
-
-        prompt_template = ChatPromptTemplate.from_template(PROMPT_ANSWER_FAULT)
-        
-        chain = prompt_template.pipe(chat).pipe(StrOutputParser())
-        with torch.no_grad():
-            resp = chain.invoke({
-                "pergunta": question, 
-            })
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        if state.model_id=="gemma4:26b":
-            fResp = _internal_extract_resposta_gemma(resp)
-        elif state.model_id=="myllama32-vision-11b":
-            fResp = _internal_extract_resposta_llama(resp)
+        # Nenhum documento aprovado e nenhuma resposta gerada: recusa com a
+        # mensagem fixa, sem chamar o LLM. Antes, PROMPT_ANSWER_FAULT fazia o
+        # modelo responder de memória.
+        fResp = MENSAGEM_RECUSA
         nw_sm = state.search_method
+        recusa = True
     else:
         fResp = state.answer
         nw_sm = "Falha"
     new_history = state.chat_history
     new_history.append(AIMessage(fResp))
-    return {"answer": fResp, "chat_history": new_history, "search_method": nw_sm}
+    return {"answer": fResp, "chat_history": new_history, "search_method": nw_sm, "recusa": recusa}
 
 
 @monitor_recursos

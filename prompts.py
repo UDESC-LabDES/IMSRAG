@@ -138,6 +138,14 @@ Question: {pergunta}
 
 Explanation:"""
 
+# Resposta fixa quando nenhum documento foi aprovado e nenhuma resposta foi gerada
+# (gen_answer_fault devolve este texto sem chamar o LLM). É parâmetro: para
+# português, a versão é "Não foram encontrados documentos ou contexto suficiente
+# para responder a esta pergunta."
+MENSAGEM_RECUSA = "No documents or sufficient context were found to answer this question."
+
+# Não usado desde o commit "feat(graph): recusa com mensagem fixa quando não há
+# documento" (branch hpo-reexecucao): substituído por MENSAGEM_RECUSA.
 PROMPT_ANSWER_FAULT = """
 You are a helpful assistant. No supporting document was found for the question below.
 Give a short, careful explanation from well-established general knowledge, in plain

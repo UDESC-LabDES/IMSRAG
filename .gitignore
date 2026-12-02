@@ -1,5 +1,8 @@
-*.sh
 logs_testes_rag_full/
 *.out
 reqs.txt
-HPO_/
+hpo/data/
+hpo/bd/
+hpo/logs_*/
+hpo/figuras_*/
+__pycache__/

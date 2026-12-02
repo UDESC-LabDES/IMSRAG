@@ -1086,6 +1086,11 @@ class ExecutorRAG:
 # ------------------------------------------------------------------------------
 # 2. FUNÇÃO OBJETIVO
 # ------------------------------------------------------------------------------
+def _n_bertscore_negativo(registros: List[Dict[str, Any]]) -> int:
+    """Quantas respostas tiveram BERTScore bruto abaixo de 0."""
+    return sum(1 for r in registros if (r.get("bertscore_bruto") or 0.0) < 0.0)
+
+
 def _media_e_erro(valores: List[float]) -> Tuple[float, float]:
     """Média e erro padrão da média (desvio populacional / raiz de n)."""
     if not valores:
@@ -1268,7 +1273,8 @@ def criar_funcao_objetivo(
                   f"{time.perf_counter() - inicio_bs:.0f}s | truncadas: "
                   f"{sum(r['bertscore_truncado_resposta'] for r in registros)} respostas, "
                   f"{sum(r['bertscore_truncado_referencia'] for r in registros)} perguntas "
-                  "com referência acima do limite")
+                  "com referência acima do limite | negativas (piso 0 na métrica): "
+                  f"{_n_bertscore_negativo(registros)}")
 
         # Score de cada pergunta: a métrica do estágio corrente.
         if eli5:
@@ -1295,8 +1301,8 @@ def criar_funcao_objetivo(
         extras: Dict[str, List[float]] = {}
         for registro in registros:
             for chave in ("rouge_l", "r_precision", "kilt_rl", "kilt_f1", "n_palavras",
-                          "bertscore", "precisao_contexto", "recall_contexto",
-                          "f1_contexto"):
+                          "bertscore", "bertscore_bruto", "precisao_contexto",
+                          "recall_contexto", "f1_contexto"):
                 if registro.get(chave) is not None:
                     extras.setdefault(chave, []).append(float(registro[chave]))
 
@@ -1316,6 +1322,8 @@ def criar_funcao_objetivo(
             "n_erros": len(erros),
             "n_recusas": sum(1 for r in registros if r["recusa"]),
             "n_reprovadas": sum(1 for r in registros if r["reprovada"]),
+            # respostas com BERTScore negativo, que o piso 0 levou a 0 na métrica
+            "n_bertscore_negativo": _n_bertscore_negativo(registros) if bertscore is not None else None,
             "recall_ouro_medio": (statistics.fmean([r.get("recall_ouro", 0.0) for r in registros])
                                   if registros else 0.0),
             **{f"{k}_medio": statistics.fmean(v) for k, v in extras.items() if v},

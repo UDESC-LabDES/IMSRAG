@@ -32,9 +32,11 @@ def test_duas_referencias_vale_a_maxima(avaliador):
     perto, = avaliador.pontuar([RESPOSTA], [[PERTO]])
     longe, = avaliador.pontuar([RESPOSTA], [[LONGE]])
     as_duas, = avaliador.pontuar([RESPOSTA], [[LONGE, PERTO]])
-    assert perto["bertscore"] > longe["bertscore"]
-    assert as_duas["bertscore"] == pytest.approx(max(perto["bertscore"], longe["bertscore"]),
-                                                 abs=1e-5)
+    assert perto["bertscore_bruto"] > longe["bertscore_bruto"]
+    assert as_duas["bertscore_bruto"] == pytest.approx(
+        max(perto["bertscore_bruto"], longe["bertscore_bruto"]), abs=1e-5)
+    for nota in (perto, longe, as_duas):   # piso 0 sobre o valor real
+        assert nota["bertscore"] == max(0.0, nota["bertscore_bruto"])
 
 
 def test_texto_acima_do_limite_e_marcado_como_truncado(avaliador):

@@ -18,13 +18,14 @@ Nada foi rodado com LLM, Ollama ou índice FAISS. Os testes usam componentes fal
 | `7ba57b8` Espaço de busca | Limiar da RS1 em 0,65–0,78. `grading_aprovacao` em degraus de 0,1 (0,3 a 1,0). A produção fora da faixa não entra no GP | As notas do grader são quase discretas: 0,62 e 0,58 aprovam os mesmos documentos. Com o limiar 0,9 a RS1 não aprova nada; registrar esse resultado na borda 0,78 enganaria o GP |
 | `305473e` Holdout | 200 perguntas fora do pool. Produção, limiares do Felipe e otimizado nas mesmas perguntas. `analise_holdout.py` faz IC por bootstrap, Wilcoxon e Holm e aplica a regra de decisão | 100 perguntas e um só Δ não separavam efeito de ruído na rodada antiga |
 | `f5ba7fe` Latência e registro | Latência por pergunta e tempo por nó. A resposta completa, o caminho no grafo, as notas do grader e da revisão ficam no JSONL. No holdout, o cache do grader começa vazio a cada pergunta | Latência é o tempo da pergunta entrar até a resposta sair. Com o cache da rodada inteira, ela sairia menor que a real |
-| este | `hpo/requirements.txt`, este documento e a estimativa do `--dry-run`, que passa a contar as três configurações do holdout | Ambiente reproduzível; a estimativa de custo tinha ficado com duas configurações no commit do holdout |
+| `ed75c20` Dependências e documentação | `hpo/requirements.txt`, este documento e a estimativa do `--dry-run`, que passa a contar as três configurações do holdout | Ambiente reproduzível; a estimativa de custo tinha ficado com duas configurações no commit do holdout |
+| este Piso no BERTScore | A métrica `bertscore` do HPO passa a ser max(0, BERTScore). O valor sem o piso fica em `bertscore_bruto`, e cada avaliação conta as respostas negativas (`n_bertscore_negativo`) | Com o *rescale*, uma resposta ruim pode ficar negativa e valeria menos que a recusa, que vale 0 |
 
 ### Métricas (commit `1cda6cc`)
 
 - **F1 de contexto**, por pergunta, no nível de página: T = páginas entregues ao gerador, G = páginas-ouro. Precisão = |T∩G|/|T|, recall = |T∩G|/|G| (é o recall do ouro de antes), F1 = 2PR/(P+R). T vazio ou recusa: 0.
 - **BERTScore**: F1 do `roberta-large` (inglês, com *rescale* pelo baseline), a nota máxima entre as respostas de referência. Calculado por lote no fim de cada avaliação, na CPU. Duas observações:
-  - Com o *rescale*, 0 é mais ou menos a nota de um par de textos sem relação, e uma resposta ruim pode ficar negativa. A recusa vale 0, então nem sempre é a pior nota.
+  - Com o *rescale*, 0 é mais ou menos a nota de um par de textos sem relação, e uma resposta ruim pode ficar negativa. Para nenhuma resposta valer menos que a recusa (0), a métrica `bertscore` usa max(0, ·). O valor sem o piso fica em `bertscore_bruto`, e `n_bertscore_negativo` conta quantas respostas ficaram abaixo de 0 em cada avaliação. A análise do holdout mostra os dois.
   - O `bert_score` corta em silêncio textos acima de 512 tokens. Cada pergunta registra se a resposta ou alguma referência foi cortada.
 - **Recusa vale 0** em todas as métricas da resposta (ROUGE-L, F1, EM, KILT-RL, KILT-F1, BERTScore). Sem isso, a própria mensagem de recusa ganharia nota.
 - **Métrica por estágio**: `limiares` e `topk` são julgados pelo F1 de contexto; `llm`, pelo BERTScore. A margem, a confirmação e o cache de avaliações usam a métrica do estágio. Todas as métricas continuam gravadas. `--metrica rougel` reproduz a rodada antiga.
@@ -85,10 +86,10 @@ O que conferir no log:
 - nas linhas `THRESHOLD`, a faixa de relevância vista contra o limiar. Com a produção (0,9), a RS1 deve aprovar pouco ou nada;
 - nas linhas `GRADING`, notas em degraus e, quando o GP propuser um corte quebrado, `grading_aprovacao X -> Y (degrau efetivo)`;
 - nas linhas de cada pergunta, `f1ctx=` e as marcas `[RECUSA]` e `[REPROVADA]`;
-- `BERTScore de 4 perguntas em Ns`, com o carregamento do modelo uma vez só;
+- `BERTScore de 4 perguntas em Ns`, com o carregamento do modelo uma vez só e a contagem de respostas negativas (piso 0);
 - no resumo da avaliação, `score[f1_contexto]`, `F1ctx`, `BERTScore`, `recusas`, `reprovadas` e a linha de latência.
 
-No `avaliacoes_*.jsonl`, confira em uma pergunta os campos `resposta`, `caminho`, `tempos_nos`, `notas_avaliador`, `nota_cu`, `nota_ar`, `latencia_s` e `bertscore_truncado_resposta`. Divida `duracao_s` por 4 para obter os minutos por pergunta (`MIN_QUESTAO`).
+No `avaliacoes_*.jsonl`, confira em uma pergunta os campos `resposta`, `caminho`, `tempos_nos`, `notas_avaliador`, `nota_cu`, `nota_ar`, `latencia_s`, `bertscore`, `bertscore_bruto` e `bertscore_truncado_resposta`. Divida `duracao_s` por 4 para obter os minutos por pergunta (`MIN_QUESTAO`).
 
 ## Rodada completa
 
@@ -104,7 +105,7 @@ Padrões novos do script: `METRICAS=por_estagio`, `VALIDAR=200`, `BERTSCORE_DEVI
 
 `hpo/testes/`, com `pytest`, sem LLM e sem índice. Rodaram num venv com as versões do `requirements.txt` (torch para CPU):
 
-- 72 testes rápidos: F1 de contexto; recusa zera as métricas (inclusive na função objetivo); métrica por estágio e cache por métrica; degraus do grader e cache pelo valor efetivo; produção fora da faixa fora do GP; `gen_answer_fault` sem chamar o LLM; revisão com nota 0; títulos das três estratégias; `analise_holdout.py` com dados sintéticos; e o grafo real com vectorstore, LLM, grader e revisão falsos, nos quatro caminhos (aprovada, recusa, reprovada pelo `END` e pelo `gen_answer_fault`), com latência e cache limpo.
-- 4 testes lentos (`-m lento`): BERTScore de verdade (recusa 0, máximo entre duas referências, texto acima de 512 tokens marcado como truncado, hash de configuração).
+- 74 testes rápidos: F1 de contexto; recusa zera as métricas (inclusive na função objetivo); piso 0 do BERTScore com o bruto gravado e os negativos contados; métrica por estágio e cache por métrica; degraus do grader e cache pelo valor efetivo; produção fora da faixa fora do GP; `gen_answer_fault` sem chamar o LLM; revisão com nota 0; títulos das três estratégias; `analise_holdout.py` com dados sintéticos; e o grafo real com vectorstore, LLM, grader e revisão falsos, nos quatro caminhos (aprovada, recusa, reprovada pelo `END` e pelo `gen_answer_fault`), com latência e cache limpo.
+- 4 testes lentos (`-m lento`): BERTScore de verdade (recusa 0, máximo entre duas referências, piso 0 sobre o valor real, texto acima de 512 tokens marcado como truncado, hash de configuração).
 
 Não testado aqui: chamadas reais ao Ollama e ao RAGAS, o índice FAISS do ELI5, a GPU, a execução do `run_hpo_eli5.sh` (só a sintaxe, com `bash -n`) e o `diag_recuperacao.py`.

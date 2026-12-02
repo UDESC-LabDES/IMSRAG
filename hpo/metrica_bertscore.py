@@ -12,8 +12,11 @@ os especiais: o que passa disso é cortado em silêncio. Por isso cada pergunta
 registra se a resposta ou alguma referência passou do limite.
 
 Com o rescale, 0 corresponde mais ou menos à nota de um par de textos sem
-relação, e uma resposta ruim pode ficar negativa. Recusa, resposta vazia e
-pergunta com erro valem 0 sem chamar o modelo.
+relação, e uma resposta ruim pode ficar negativa. Como a recusa vale 0, uma
+resposta negativa valeria menos que recusar. Por isso a métrica que guia o HPO,
+"bertscore", é max(0, F1): nenhuma resposta vale menos que a recusa. O valor
+sem o piso fica em "bertscore_bruto". Recusa, resposta vazia e pergunta com
+erro valem 0 nos dois, sem chamar o modelo.
 
 O modelo é carregado uma vez, no primeiro uso, e reaproveitado. O dispositivo
 padrão é a CPU, para não disputar a GPU com o Ollama.
@@ -89,12 +92,14 @@ class AvaliadorBERTScore:
     def pontuar(self, respostas: Sequence[str], referencias: Sequence[Sequence[str]],
                 zerar: Optional[Sequence[bool]] = None) -> List[Dict[str, Any]]:
         """
-        Uma entrada por pergunta, com "bertscore" (F1 máximo entre as
-        referências), "bertscore_truncado_resposta" e
+        Uma entrada por pergunta, com "bertscore_bruto" (F1 máximo entre as
+        referências, pode ser negativo), "bertscore" (max(0, bruto), a métrica
+        do HPO), "bertscore_truncado_resposta" e
         "bertscore_truncado_referencia". `zerar[i]` verdadeiro (recusa, erro)
         dá 0 sem chamar o modelo. Todos os pares vão numa chamada só.
         """
-        saida = [{"bertscore": 0.0, "bertscore_truncado_resposta": False,
+        saida = [{"bertscore": 0.0, "bertscore_bruto": 0.0,
+                  "bertscore_truncado_resposta": False,
                   "bertscore_truncado_referencia": False} for _ in respostas]
         candidatos: List[str] = []
         alvos: List[str] = []
@@ -119,5 +124,7 @@ class AvaliadorBERTScore:
             for i, valor in zip(dono, f1.tolist()):
                 melhor[i] = max(melhor.get(i, float("-inf")), float(valor))
             for i, valor in melhor.items():
-                saida[i]["bertscore"] = valor
+                saida[i]["bertscore_bruto"] = valor
+                # piso 0: nenhuma resposta vale menos que a recusa
+                saida[i]["bertscore"] = max(0.0, valor)
         return saida

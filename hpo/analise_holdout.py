@@ -38,8 +38,10 @@ import numpy as np
 from scipy.stats import wilcoxon
 
 PRINCIPAIS = ("f1_contexto", "bertscore")
-METRICAS = ("f1_contexto", "bertscore", "precisao_contexto", "recall_contexto",
-            "rouge_l", "f1", "kilt_rl", "kilt_f1", "r_precision")
+# bertscore é a métrica do HPO, com piso 0; bertscore_bruto (sem o piso) fica
+# como secundária, para ver se o piso muda a conclusão
+METRICAS = ("f1_contexto", "bertscore", "bertscore_bruto", "precisao_contexto",
+            "recall_contexto", "rouge_l", "f1", "kilt_rl", "kilt_f1", "r_precision")
 ORDEM = ("producao", "felipe", "otimizado")
 ALFA = 0.05
 REGRA = ("O otimizado substitui a produção se melhorar pelo menos uma métrica principal "

@@ -42,7 +42,8 @@ class _BERTScoreFixo:
     """0,7 para toda resposta não zerada; registra o que recebeu."""
 
     def pontuar(self, respostas, referencias, zerar):
-        return [{"bertscore": 0.0 if z else 0.7, "bertscore_truncado_resposta": False,
+        return [{"bertscore": 0.0 if z else 0.7, "bertscore_bruto": 0.0 if z else 0.7,
+                 "bertscore_truncado_resposta": False,
                  "bertscore_truncado_referencia": False} for z in zerar]
 
     def info(self):

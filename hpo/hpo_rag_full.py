@@ -2224,7 +2224,8 @@ def main() -> None:
         n_etapas = n_params
     extra = (
         (2 * len(pool) if args.avaliar_pool else 0)
-        + 2 * args.validar
+        # holdout: produção, limiares do Felipe (só ELI5) e otimizado
+        + (3 if args.dataset == "eli5" else 2) * args.validar
         + 2 * n_etapas * args.confirmar   # confirmação: candidato x produção por etapa
     )
     print(

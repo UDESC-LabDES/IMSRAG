@@ -2,6 +2,8 @@
 
 Otimização de hiperparâmetros (HPO) de um sistema RAG construído com LangGraph e Ollama, avaliada no dataset **ELI5 (versão KILT)**: perguntas abertas com respostas longas e páginas da Wikipédia anotadas como fonte.
 
+> **Reexecução (branch `hpo-reexecucao`).** Este README descreve a rodada de 22/10/2026. As mudanças da rodada nova (métrica por estágio com F1 de contexto e BERTScore, recusa com mensagem fixa, holdout de 200 com análise estatística, latência) e os comandos do piloto estão em [docs/MUDANCAS_REEXECUCAO.md](docs/MUDANCAS_REEXECUCAO.md).
+
 A busca é **bayesiana** (processo gaussiano + Expected Improvement) e roda em três estágios, nesta ordem:
 
 1. **limiares:** `threshold_similarity`, `lambda_mult` e `grading_aprovacao`, que decidem *quais* documentos chegam ao gerador;
@@ -26,7 +28,7 @@ download ELI5/KILT → corpus (páginas-ouro + distratoras) → chunking + FAISS
 - **GPU** para construir o índice. O embedding do corpus com `multilingual-e5-large` leva horas na CPU.
 - **Disco:** cerca de 35 GiB para o *knowledge source* do KILT, usado só para montar o corpus.
 
-> Não há `requirements.txt`; a lista acima saiu dos imports do código. As pastas `data/` e `bd/` estão no `.gitignore` e são criadas pelo pipeline.
+> O [requirements.txt](requirements.txt) traz o `pip freeze` do servidor em que a rodada antiga rodou, mais o `bert-score` (e `scipy`, já no freeze, para a análise do holdout). As pastas `data/` e `bd/` estão no `.gitignore` e são criadas pelo pipeline.
 
 ### Módulos da raiz do repositório
 
@@ -69,10 +71,12 @@ O [run_hpo_eli5.sh](run_hpo_eli5.sh) cobre todas as etapas. Ele pula download, c
 
 | Variável | Padrão | Para quê |
 |---|---|---|
-| `METRICAS` | `rougel f1` | Métricas que guiam a busca; cada uma é uma rodada completa |
+| `METRICAS` | `por_estagio` | Uma rodada completa por item; `por_estagio` usa `METRICA_POR_ESTAGIO`, e `rougel f1` reproduz a rodada antiga |
+| `METRICA_POR_ESTAGIO` | `limiares=f1_contexto,topk=f1_contexto,llm=bertscore` | Métrica que julga cada estágio |
+| `BERTSCORE_DEVICE` | `cpu` | Dispositivo do BERTScore |
 | `POOL_HPO` / `SUBAMOSTRA` | 600 / 30 | Questões no pool e questões por avaliação |
 | `TRIALS_LIMIARES` / `TRIALS_TOPK` / `TRIALS_LLM` | 25 / 20 / 25 | Avaliações por estágio |
-| `CONFIRMAR` / `VALIDAR` | 30 / 100 | Questões da confirmação e do holdout final |
+| `CONFIRMAR` / `VALIDAR` | 30 / 200 | Questões da confirmação e do holdout final |
 | `MARGEM` | 1.0 | Múltiplo do erro padrão exigido para trocar de líder |
 | `LIMITES` | `threshold_similarity=0.65,0.78` | Faixa de busca; recalcule com `diag_recuperacao.py` no servidor antes da rodada |
 | `REVIEW` | 1 | Liga o review com RAGAS |

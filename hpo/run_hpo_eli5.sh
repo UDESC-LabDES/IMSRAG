@@ -46,7 +46,10 @@ TRIALS_TOPK="${TRIALS_TOPK:-20}"
 TRIALS_LLM="${TRIALS_LLM:-25}"
 MARGEM="${MARGEM:-1.0}"
 CONFIRMAR="${CONFIRMAR:-30}"
-VALIDAR="${VALIDAR:-100}"             # holdout disjunto: o test do KILT não tem respostas
+# Holdout disjunto do pool (o test do KILT não tem respostas), sorteado com a
+# semente SEED+1. A comparação final avalia nele produção, os limiares da rodada
+# do Felipe e o otimizado, nas mesmas perguntas; analise_holdout.py faz a estatística.
+VALIDAR="${VALIDAR:-200}"
 
 GRADING_VOTOS="${GRADING_VOTOS:-1}"
 GRADING_WORKERS="${GRADING_WORKERS:-1}"   # llama-server com -np 1
@@ -200,6 +203,13 @@ for METRICA in $METRICAS; do
     fi
     python3 analise_documentos.py --log "$SAIDA"/avaliacoes_*.jsonl --rotulos validacao \
         --saida "$FIGURAS/documentos.png" > /dev/null 2>&1 || true
+    if python3 analise_holdout.py --logs "$SAIDA"/avaliacoes_*.jsonl \
+        --saida-md "$SAIDA/analise_holdout.md" --saida-csv "$SAIDA/analise_holdout.csv" \
+        > "$SAIDA/analise_holdout.txt" 2>&1; then
+        echo "    holdout: $SAIDA/analise_holdout.md"
+    else
+        echo "[!] Falha na análise do holdout; consulte $SAIDA/analise_holdout.txt."
+    fi
 
     RESUMO_FINAL="$RESUMO_FINAL
   [$METRICA] $MELHORES

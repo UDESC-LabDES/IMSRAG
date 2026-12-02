@@ -179,6 +179,19 @@ def _grafico_parametros(registros: List[Dict[str, Any]], y: float,
     return "".join(partes), altura
 
 
+def _par_base_otimizado(validacoes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    [base, otimizado] entre as validações (já em ordem de tempo). Desde a
+    rodada nova, o holdout tem três configurações marcadas em "configuracao"
+    (producao, felipe, otimizado): base é a produção. Sem a marca, vale o
+    formato antigo: as duas últimas, nessa ordem.
+    """
+    marcadas = {r["configuracao"]: r for r in validacoes if r.get("configuracao")}
+    if "producao" in marcadas and "otimizado" in marcadas:
+        return [marcadas["producao"], marcadas["otimizado"]]
+    return validacoes[-2:]
+
+
 def _grafico_validacao(registros: List[Dict[str, Any]], y: float,
                        largura: float) -> Tuple[str, float]:
     altura = 190
@@ -191,7 +204,7 @@ def _grafico_validacao(registros: List[Dict[str, Any]], y: float,
         partes.append(_texto(largura / 2, y + 95, "Sem par completo de validação", 13))
         return "".join(partes), altura
 
-    validacoes = validacoes[-2:]
+    validacoes = _par_base_otimizado(validacoes)
     pontos = [
         (0, "base", float(validacoes[0]["score_medio"])),
         (0, "otimizado", float(validacoes[1]["score_medio"])),
@@ -253,7 +266,7 @@ def gerar_barras_validacao(registros: List[Dict[str, Any]], destino: str) -> boo
     if len(validacoes) < 2:
         return False
 
-    base, otimizado = validacoes[-2:]
+    base, otimizado = _par_base_otimizado(validacoes)
     scores = [float(base["score_medio"]), float(otimizado["score_medio"])]
     largura, altura = 760, 440
     esquerda, direita, topo, baixo = 100, 40, 70, 80

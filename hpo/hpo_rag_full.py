@@ -1184,6 +1184,7 @@ def criar_funcao_objetivo(
             "rotulo": rotulo,
             "param_otimizado": (contexto or {}).get("param_otimizado"),
             "geracao": (contexto or {}).get("geracao"),
+            "configuracao": (contexto or {}).get("configuracao"),
             "grading_aprovacao_proposto": params_propostos.get("grading_aprovacao"),
             "grading_aprovacao_efetivo": params.get("grading_aprovacao"),
             "metrica_score": metrica,
@@ -1741,6 +1742,10 @@ METRICAS_ELI5 = ("rougel", "kilt_rl", "kilt_f1", "bertscore", "f1_contexto",
 # Cada estágio julgado pelo que controla: os limiares e o top-k decidem quais
 # páginas chegam ao gerador (F1 de contexto); o LLM decide o texto (BERTScore).
 METRICA_POR_ESTAGIO_ELI5 = "limiares=f1_contexto,topk=f1_contexto,llm=bertscore"
+# Segunda referência no holdout: os limiares que a rodada do Felipe (20261022,
+# ROUGE-L) escolheu; o resto fica igual à produção. 0.26 vale 0.3 no degrau.
+LIMIARES_FELIPE = {"threshold_similarity": 0.65, "lambda_mult": 0.9,
+                   "grading_aprovacao": 0.26}
 
 
 def resolver_metricas(args) -> Dict[str, str]:
@@ -2281,23 +2286,41 @@ def main() -> None:
                 estratificar_nivel=args.estratificar_nivel,
             )
         print(f"\n{'='*70}\nValidação em {len(holdout)} questões disjuntas\n{'='*70}")
-        contexto_log.update({"param_otimizado": None, "geracao": None})
         objetivo_val = criar_funcao_objetivo(
             executor, holdout, jsonl, rotulo="validacao", contexto=contexto_log
         )
-        print("\n[base]")
-        score_base, resumo_base = objetivo_val(dict(PARAMETROS_BASE))
-        print("\n[otimizado]")
-        score_otim, resumo_otim = objetivo_val(dict(melhores))
+        # As mesmas perguntas para todas: produção, a segunda referência (só no
+        # ELI5: os limiares da rodada do Felipe) e o otimizado desta rodada.
+        configuracoes = {"producao": dict(PARAMETROS_BASE)}
+        if args.dataset == "eli5":
+            configuracoes["felipe"] = {**PARAMETROS_BASE, **LIMIARES_FELIPE}
+        configuracoes["otimizado"] = dict(melhores)
+        resumos: Dict[str, Dict[str, Any]] = {}
+        for nome_cfg, params_cfg in configuracoes.items():
+            print(f"\n[{nome_cfg}] {params_efetivos(params_cfg)}")
+            contexto_log.update({"param_otimizado": None, "geracao": None,
+                                 "configuracao": nome_cfg})
+            _, resumos[nome_cfg] = objetivo_val(params_cfg)
+        contexto_log.pop("configuracao", None)
         validacao["holdout"] = {
             "n": len(holdout),
-            "metrica_score": resumo_base.get("metrica_score"),
-            "base": {k: resumo_base[k] for k in ("score_medio", "em_medio", "f1_medio")},
-            "otimizado": {k: resumo_otim[k] for k in ("score_medio", "em_medio", "f1_medio")},
-            "metricas_base": resumo_base.get("metricas"),
-            "metricas_otimizado": resumo_otim.get("metricas"),
-            "delta_score": score_otim - score_base,
+            "questoes": [i["id"] for i in holdout],
+            "metrica_score": resumos["producao"].get("metrica_score"),
+            "configuracoes": {
+                nome_cfg: {
+                    "params": params_efetivos(params_cfg),
+                    **{k: resumos[nome_cfg][k] for k in ("score_medio", "em_medio", "f1_medio")},
+                    "metricas": resumos[nome_cfg].get("metricas"),
+                }
+                for nome_cfg, params_cfg in configuracoes.items()
+            },
+            "delta_score": resumos["otimizado"]["score_medio"] - resumos["producao"]["score_medio"],
+            "analise": "IC, Wilcoxon e Holm: python3 analise_holdout.py --logs " + jsonl,
         }
+        # chaves do formato antigo, que o aplicar_params.py lê
+        for chave, nome_cfg in (("base", "producao"), ("otimizado", "otimizado")):
+            validacao["holdout"][chave] = {
+                k: resumos[nome_cfg][k] for k in ("score_medio", "em_medio", "f1_medio")}
 
     resultado = {
         "melhores_parametros": melhores,

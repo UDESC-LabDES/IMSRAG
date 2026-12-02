@@ -135,7 +135,7 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_ollama.embeddings import OllamaEmbeddings
 from ragas.embeddings.base import LangchainEmbeddingsWrapper
 from extract_functions import _internal_extract_resposta_gemma, _internal_extract_resposta_llama, _internal_extrair_descricao, _internal_extract_resposta_gemma_2
-from prompts import PROMPT_ANSWER,PROMPT_GRADER_MMR,PROMPT_FALLBACK,PROMPT_ANSWER_FAULT,PROMPT_ANSWER_WITHOUT_HISTORY,PROMPT_AVALIAR_CONTEXTO,PROMPT_GRADER,PROMPT_QUERY_ASSUNTO,PROMPT_QUERY_CONTEUDO_RESPOSTA,PROMPT_QUERY_INFORMACOES_RELEVANTES_SOBRE,PROMPT_QUERY_OBJETIVO,PROMPT_QUERY_PONTOS_PRINCIPAIS,PROMPT_RESUMO_HISTORICO,PROMPT_REVIEW
+from prompts import PROMPT_ANSWER,PROMPT_GRADER_MMR,PROMPT_FALLBACK,PROMPT_ANSWER_FAULT,PROMPT_ANSWER_WITHOUT_HISTORY,PROMPT_AVALIAR_CONTEXTO,PROMPT_GRADER,PROMPT_RESUMO_HISTORICO,PROMPT_REVIEW,PROMPTS_EXPANSAO
 import httpx
 # from ragas.metrics import DiscreteMetric
 # from ragas.dataset_schema import SingleTurnSample
@@ -164,11 +164,11 @@ class GraphState(BaseModel):
 _model_cache = {}
 
 
-def formatar_historico(hist: List[BaseMessage], max_messages: int) -> string:
+def formatar_historico(hist: List[BaseMessage], max_messages: int) -> str:
     count = 0
     final_hist =[]
     if not hist:
-        return "Nenhum histórico de conversa ainda."
+        return "No conversation history yet."
     for c in hist:
         if count > max_messages:
             break
@@ -177,9 +177,9 @@ def formatar_historico(hist: List[BaseMessage], max_messages: int) -> string:
     formatted_lines = []
     for msg in final_hist:
         if isinstance(msg, HumanMessage):
-            formatted_lines.append(f"Usuário: {msg.content}")
+            formatted_lines.append(f"User: {msg.content}")
         elif isinstance(msg, AIMessage):
-            formatted_lines.append(f"Sua Resposta Anterior: {msg.content}")
+            formatted_lines.append(f"Assistant: {msg.content}")
     return "\n".join(formatted_lines)
 
 
@@ -358,8 +358,8 @@ def generate_new_query(prompt: str, model_id: str, original_question: str) -> st
 def gerar_sub_queries(state: GraphState, EMBEDDING_MODEL: str):
     embedder = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL, model_kwargs={'device':'cpu'})
     new_queries = []
-    prompts_queries = [PROMPT_QUERY_ASSUNTO,PROMPT_QUERY_OBJETIVO,PROMPT_QUERY_PONTOS_PRINCIPAIS, PROMPT_QUERY_CONTEUDO_RESPOSTA, PROMPT_QUERY_INFORMACOES_RELEVANTES_SOBRE]
-    for prompt in prompts_queries:
+    # Expansão em três eixos: assunto, sinônimos e tópicos
+    for prompt in PROMPTS_EXPANSAO:
         new_queries.append(generate_new_query(prompt=prompt, model_id=state.model_id,original_question=state.question))
     all_queries = [state.question] + new_queries 
     q_vectors = []
@@ -385,8 +385,8 @@ def retrieve_docs_similarity_node(state: GraphState,vectorstore: FAISS, k_docs: 
     all_retrieved_docs = []
 
 
-    
-    num_docs_per_query = k_docs // 5
+
+    num_docs_per_query = max(1, k_docs // len(q_vectors))
     print("\n\nStarting retrieval...\n\n")
     for i, q_vector in enumerate(q_vectors):
     
@@ -432,7 +432,7 @@ def retrieve_docs_similarity_node(state: GraphState,vectorstore: FAISS, k_docs: 
         print(f"Arquivo {arquivo}. \n")
         url = f"https://sistemas.epagri.sc.gov.br/sedimob/consulta.action?subFuncao=consultaDiagnostico&cdEstrutura={arquivo.replace('.txt','')}&isEdicao=N&epagriTEC=S"
         descricao = _internal_extrair_descricao(doc.page_content)
-        full_content = f"Título: {titulo}\n\nDescrição: {descricao}"
+        full_content = f"Title: {titulo}\n\nDescription: {descricao}"
         proc_docs.append(Document(page_content=full_content, metadata={"url": url, "title": titulo}))
     new_history = state.chat_history
     if len(new_history)> 2:
@@ -1237,8 +1237,8 @@ def retrieve_docs_similarity_threshold_node(state: GraphState, vectorstore: FAIS
     all_queries = state.sub_queries_str
     all_retrieved_docs = []
     q_vectors = state.sub_queries_embedded
-    
-    num_docs_per_query = k_docs // 5
+
+    num_docs_per_query = max(1, k_docs // len(q_vectors))
     print("\n\nStarting retrieval...\n\n")
     for i, q_vector in enumerate(q_vectors):
 
@@ -1273,7 +1273,7 @@ def retrieve_docs_similarity_threshold_node(state: GraphState, vectorstore: FAIS
         print(f"Arquivo {arquivo}. \n")
         url = f"https://sistemas.epagri.sc.gov.br/sedimob/consulta.action?subFuncao=consultaDiagnostico&cdEstrutura={arquivo.replace('.txt','')}&isEdicao=N&epagriTEC=S"
         descricao = _internal_extrair_descricao(doc[0].page_content)
-        full_content = f"Título: {titulo}\n\nDescrição: {descricao}"
+        full_content = f"Title: {titulo}\n\nDescription: {descricao}"
         proc_docs.append(Document(page_content=full_content, metadata={"source": url}))
     
     new_history = state.chat_history
@@ -1303,11 +1303,11 @@ def retrieve_docs_mmr_node(state: GraphState, vectorstore: FAISS, k_docs: int = 
 
     all_retrieved_docs = []
     q_vectors = state.sub_queries_embedded
-    
-    num_docs_per_query = k_docs // 5
+
+    num_docs_per_query = max(1, k_docs // len(q_vectors))
     print("\n\nStarting retrieval...\n\n")
     for i, q_vector in enumerate(q_vectors):
-    
+
 
         retrieved_docs = vectorstore.max_marginal_relevance_search_by_vector(
             embedding=q_vector,
@@ -1339,7 +1339,7 @@ def retrieve_docs_mmr_node(state: GraphState, vectorstore: FAISS, k_docs: int = 
         print(f"Arq {arquivo}\n")
         url = f"https://sistemas.epagri.sc.gov.br/sedimob/consulta.action?subFuncao=consultaDiagnostico&cdEstrutura={arquivo.replace('.txt','')}&isEdicao=N&epagriTEC=S"
         descricao = _internal_extrair_descricao(doc.page_content)
-        full_content = f"Título: {titulo}\n\nDescrição: {descricao}"
+        full_content = f"Title: {titulo}\n\nDescription: {descricao}"
         proc_docs.append(Document(page_content=full_content, metadata={"source": url}))
     
     new_history = state.chat_history
@@ -1364,9 +1364,9 @@ def resume_historico(state: GraphState):
     history = []
     for i in state.chat_history:
         if isinstance(i,HumanMessage):
-            history.append(f"Humano: '{i.content}'")
+            history.append(f"User: '{i.content}'")
         elif isinstance(i,AIMessage):
-            history.append(f"IA: '{i.content}'")
+            history.append(f"Assistant: '{i.content}'")
     formatted_hist = "\n".join(history)
 
     model_id = state.model_id
@@ -1448,7 +1448,11 @@ def verify_context(state:GraphState):
     elif state.model_id=="myllama32-vision-11b":
         fResp = _internal_extract_resposta_llama(resp)
     # print(f"\n\nVERIFY CONTEXT: {fResp}\n\n")
-    if "não" in fResp: 
+    # PROMPT_AVALIAR_CONTEXTO responde 'yes'/'no'; checa a primeira palavra
+    # para não confundir 'no' com palavras como 'not' ou 'know'.
+    palavras = fResp.strip().lower().split()
+    primeira = palavras[0].strip(".,;:!'\"*") if palavras else ""
+    if primeira == "no":
         return {"chat_history": []}
     else:
         return {"chat_history": context}

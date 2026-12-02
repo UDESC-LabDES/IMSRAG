@@ -7,7 +7,9 @@ def _internal_extract_resposta_llama(resposta: str) -> str:
     return res.group(1).strip() if res else resposta.strip()
 
 def _internal_extract_resposta_gemma(resposta: str) -> str:
-    padrao = r"(?:model\s+)(.*)"
+    # Ancorado no início: o Ollama devolve só a resposta, e um "model " no meio
+    # do texto (comum em inglês) não pode cortar o que vem antes.
+    padrao = r"^\s*model\s+(.*)"
     res = re.search(padrao, resposta, re.DOTALL)
     return res.group(1).strip() if res else resposta.strip()
 

@@ -1,223 +1,263 @@
 PROMPT_GRADER = """
-Você é um avaliador de Relevância de Contexto (Context Relevance). Seu objetivo é analisar se o documento fornece blocos de construção úteis para responder à pergunta.
+You are a Context Relevance grader for a question-answering assistant. Your goal is
+to judge whether the document below helps to answer and explain the user question.
 
-MÉTODO DE AVALIAÇÃO (PUNIÇÃO PROGRESSIVA):
-Você deve iniciar a sua avaliação com a NOTA MÁXIMA de 1.0. A partir desse valor, aplique as seguintes punições (subtrações) caso o documento não possua os elementos exigidos:
+GRADING METHOD (PROGRESSIVE PENALTIES):
+Start from the MAXIMUM score of 1.0 and subtract the penalties that apply:
 
-- NOTA INICIAL: 1.0
-- PUNIÇÃO 1 (Sem conteúdo capital): Se o documento NÃO contém a resposta direta à pergunta NEM explica fatores causais primários (como detalhes vitais de clima ou regras do processo), 
-subtraia -0.1.
-- PUNIÇÃO 2 (Sem dados interessantes): Se o documento também NÃO possui dados de suporte, métricas, componentes operacionais ou informações complementares úteis sobre as entidades da pergunta, 
-subtraia mais -0.1.
-- PUNIÇÃO 3 (Superficialidade): Se o documento for apenas uma menção vaga das palavras-chave, sem agregar valor explicativo, subtraia mais -0.5.
-- PUNIÇÃO EXTREMA (Ruído Absoluto): Se o documento trata de uma cultura diferente (ex: Banana quando a pergunta é sobre Arroz) ou um tema 100% desconexo, a nota é imediatamente 0.0.
+- INITIAL SCORE: 1.0
+- PENALTY 1 (No key content): if the document does NOT state the answer NOR a fact,
+  mechanism, cause or definition needed to explain it, subtract -0.1.
+- PENALTY 2 (No supporting detail): if the document ALSO lacks examples, context,
+  figures or background about the concepts in the question, subtract a further -0.1.
+- PENALTY 3 (Superficiality): if the document only mentions the keywords in passing,
+  adding no explanatory value, subtract a further -0.5.
+- EXTREME PENALTY (Absolute noise): if the document is about a different subject that
+  merely shares words with the question, the score is immediately 0.0.
 
-Abaixo está o documento:
-### Documento
+### Document
 {doc}
 
-Abaixo está a pergunta do usuário:
-### Pergunta
+### Question
 {pergunta}
 
-Calcule a nota mentalmente subtraindo as punições do valor inicial de 1.0.
-Responda APENAS com a nota em formato numérico. Não escreva NENHUMA palavra, justificativa ou texto adicional. Apenas o número.
-"""
+Compute the score mentally by subtracting the penalties from 1.0.
+Reply ONLY with the score as a number. No words, no justification. Just the number.
+
+Score:"""
 
 PROMPT_GRADER_MMR = """
-Você é um avaliador de Diversidade de Contexto (MMR). Seu objetivo é aprovar documentos que sirvam como "pano de fundo", trazendo perspectivas diferentes ou complementares.
+You are a Context Diversity grader (MMR) for a question-answering assistant. Your goal
+is to approve documents that add useful background or a complementary perspective
+for explaining the answer.
 
-MÉTODO DE AVALIAÇÃO (PUNIÇÃO PROGRESSIVA):
-Você deve iniciar a sua avaliação com a NOTA MÁXIMA de 1.0. A partir desse valor, aplique as seguintes punições (subtrações) caso o documento não possua os elementos exigidos:
+GRADING METHOD (PROGRESSIVE PENALTIES):
+Start from the MAXIMUM score of 1.0 and subtract the penalties that apply:
 
-- NOTA INICIAL: 1.0
-- PUNIÇÃO 1 (Sem diversidade útil): Se o documento NÃO traz dados históricos, técnicas alternativas, detalhamentos do ecossistema, características regionais ou curiosidades ligadas ao contexto da
- pergunta, subtraia -0.2.
-- PUNIÇÃO 2 (Falta de Foco): Se o documento for genérico demais, contendo apenas algumas palavras soltas sem ajudar a compreender o ambiente do problema, subtraia mais -0.3.
-- PUNIÇÃO EXTREMA (Ruído Absoluto): Se o documento trata de uma cultura diferente (ex: Banana quando a pergunta é sobre Arroz) ou assunto completamente desconexo, a nota é imediatamente 0.0.
+- INITIAL SCORE: 1.0
+- PENALTY 1 (No useful diversity): if the document does NOT bring background,
+  related concepts, causes, consequences, examples or context that would enrich the
+  explanation, subtract -0.2.
+- PENALTY 2 (Lack of focus): if the document is too generic to help understand the
+  question, subtract a further -0.3.
+- EXTREME PENALTY (Absolute noise): if the document is about an unrelated subject,
+  the score is immediately 0.0.
 
-Abaixo está o documento:
-### Documento
+### Document
 {doc}
 
-Abaixo está a pergunta:
-### Pergunta
+### Question
 {pergunta}
 
-Calcule a nota mentalmente subtraindo as punições do valor inicial de 1.0.
-Responda APENAS com a nota em formato numérico. Não escreva NENHUMA palavra, justificativa ou texto adicional. Apenas o número.
-"""
+Compute the score mentally by subtracting the penalties from 1.0.
+Reply ONLY with the score as a number. No words, no justification. Just the number.
+
+Score:"""
 
 PROMPT_REVIEW = """
-Você é um avaliador e seu papel é avaliar se a resposta oferecida está de acordo com o contexto fornecido, avaliando de 0.0 a 1.0, em ponto flutuante, de acordo com os seguintes critérios:
-Critério 1: Compare token a token do contexto com a resposta, penalizando a falta de tokens importantes na resposta.
-Critério 2: Avalie o conteúdo da resposta e compare com o contexto fornecido, verificando se a resposta está de acordo com o contexto. Caso não esteja, aplique punições na nota final.
+You are a grader. Judge whether the answer is grounded in the provided context, from 0.0
+to 1.0 in floating point, using the following criteria:
+Criterion 1: compare the content of the answer with the context, penalizing claims that
+the context does not support.
+Criterion 2: penalize specific facts (names, numbers, dates) that are absent from the
+context.
 
-A nota deve ser dada seguindo a seguinte escala (valores nos intervalos entre os mencionados podem ser usados):
-Nota próxima de 0.0 -> A resposta não utiliza o contexto fornecido e usa somente o conhecimento do modelo.
-Nota próxima de 0.5 -> A resposta utiliza parcialmente o contexto fornecido, contendo elementos que não estão presentes no contexto.
-Nota próxima de 1.0 -> A resposta é formada somente com elementos fornecidos no contexto.
+Scale (intermediate values are allowed):
+Close to 0.0 -> the answer ignores the context.
+Close to 0.5 -> the answer partly uses the context and adds unsupported content.
+Close to 1.0 -> the answer is supported by the context.
 
-Abaixo está a pergunta:
-### Resposta
+### Answer
 {resposta}
 
-
-Abaixo está o contexto oferecido para as respostas:
-### Contexto
+### Context
 {contexto}
 
-
-Responda apenas com a nota (entre 0.0 e 1.0) e seja rigoroso na análise (evite dar nota 0.0).
+Answer only with the score (between 0.0 and 1.0) and be strict (avoid giving exactly 0.0).
 """
 
 
 PROMPT_FALLBACK = """
-Você é um avaliador e seu papel é avaliar se uma resposta responde completamente à uma pergunta, avaliando de 0.0 a 1.0 de acordo com os seguintes critérios (valores nos intervalos entre os mencionados podem ser usados):
+You are a grader. Judge whether the answer explains what the question asks, from 0.0 to
+1.0 (intermediate values are allowed):
 
-Nota próxima de 0.0 -> A resposta não responde a pergunta.
-Nota próxima de 0.5 -> A resposta responde a pergunta, mas faltam elementos na resposta.
-Nota próxima de 1.0 -> A resposta responde completamente a pergunta.
+Close to 0.0 -> the answer does not address the question.
+Close to 0.5 -> the answer addresses the question but leaves out an important part.
+Close to 1.0 -> the answer fully explains what was asked.
 
-### Pergunta
+### Question
 {pergunta}
 
-
-### Resposta
+### Answer
 {resposta}
 
-
-Seja rigoroso na avaliação e retorne somente a nota (entre 0.0 e 1.0, evite dar nota 0.0).
+Be strict and return only the score (between 0.0 and 1.0, avoid giving exactly 0.0).
 """
+
+_REGRAS_RESPOSTA = """Rules:
+- Explain the answer clearly, as you would to a curious person without specialist
+  background: state the answer, then the reason or mechanism behind it.
+- Ground your explanation in the documents. Use them for facts, causes and examples.
+- If the documents only partly cover the question, complete the explanation with
+  well-established general knowledge, without inventing specific names, numbers or
+  dates.
+- Write plain prose in one to three short paragraphs, about 100 to 200 words.
+- Do not use headings, bullet points, markdown, or a preamble such as "Answer:" or
+  "Based on the documents". Do not mention the documents."""
 
 PROMPT_ANSWER = """
-Você é um assistente especialista em agricultura, focado em fornecer respostas precisas e úteis.
+You are a helpful assistant that answers questions with clear explanations.
 
-### DOCUMENTOS DE APOIO ###
-Os documentos abaixo contêm informações relevantes. Use somente os dados destes documentos para construir uma resposta rica e bem fundamentada.
-### Documentos
+Documents:
+<documents>
 {contexto}
+</documents>
 
-
-### HISTÓRICO DA CONVERSA ###
-O diálogo a seguir representa a interação até o momento. Utilize este histórico para compreender o contexto e manter a continuidade da conversa.
-### Historico
+Conversation so far:
+<history>
 {historico}
+</history>
 
+Question: {pergunta}
 
-### TAREFA PRINCIPAL ###
-Seu objetivo é formular uma resposta completa usando o apenas que foi passado nos documentos de apoio e baseado no histórico da conversa, direcionando-a especificamente para a pergunta atual do usuário. 
-### Pergunta
-{pergunta}
+""" + _REGRAS_RESPOSTA + """
 
-
-
-
-"""
+Explanation:"""
 
 PROMPT_ANSWER_WITHOUT_HISTORY = """
-Você é um assistente especialista em agricultura, focado em fornecer respostas precisas e úteis.
+You are a helpful assistant that answers questions with clear explanations.
 
-### DOCUMENTOS DE APOIO ###
-Os documentos abaixo contêm informações relevantes. Use somente os dados destes documentos para construir uma resposta rica e bem fundamentada.
-<documentos>
+Documents:
+<documents>
 {contexto}
-</documentos>
+</documents>
 
+Question: {pergunta}
 
-### TAREFA PRINCIPAL ###
-Seu objetivo é formular uma resposta completa usando o apenas que foi passado nos documentos de apoio, direcionando-a especificamente para a pergunta atual do usuário. 
-<pergunta_atual>
-{pergunta}
-</pergunta_atual>
+""" + _REGRAS_RESPOSTA + """
 
-
-
-"""
+Explanation:"""
 
 PROMPT_ANSWER_FAULT = """
-Você é um assistente para responder perguntas. Você não encontrou respostas nos documentos trazidos pelo site EpagriTEC. 
-Elabore uma resposta para a pergunta abaixo dizendo que não conseguiu responder e recomende o material da EpagriTEC para consulta.
+You are a helpful assistant. No supporting document was found for the question below.
+Give a short, careful explanation from well-established general knowledge, in plain
+prose (about 60 to 120 words), without inventing specific names, numbers or dates.
+Do not use markdown or a preamble.
 
-<pergunta>
-{pergunta}
-</pergunta>
+Question: {pergunta}
 
-
-"""
-
-
-PROMPT_RESUMO_HISTORICO = """
-Você é um assistente para responder perguntas sobre agricultura. Você receberá uma troca de mensagens anteriores entre uma Inteligência Artificial e um humano. 
-Seu papel é resumir e sintetizar o conteúdo dessa troca de mensagens, focando no tema tratado e nas informações relevantes já mencionadas por ambas as partes.
-
-Busque formular esse resumo somente com o conteúdo da troca de mensagem.
-
-MENSAGENS:
-<historico>
-{historico}
-</historico>
-
-
-"""
-
-
-PROMPT_AVALIAR_CONTEXTO ="""
-Você é um avaliador de contextos. Você deve verificar se o contexto apresentado é válido para a pergunta feita. Responda com 'sim' ou 'não'.
-
-<contexto>
-{contexto}
-</contexto>
-
-<pergunta>
-{pergunta}
-</pergunta>
-"""
+Explanation:"""
 
 
 
 PROMPT_QUERY_ASSUNTO = """
-Você é um especialista em Agronomia no estado de Santa Catarina. Você têm o papel de descrever brevemente o assunto principal da pergunta do usuário.
-Você deve ser o mais sucinto possível em sua resposta.
+What is the main subject of the question below? Describe it in one short line,
+naming the key concepts. No explanation.
 
-<PERGUNTA>
-{pergunta}
-</PERGUNTA>
+Question: {pergunta}
 
-"""
+Subject:"""
 
 PROMPT_QUERY_OBJETIVO = """
-Você é um especialista em Agronomia no estado de Santa Catarina. Você têm o papel de descrever brevemente o objetivo principal da pergunta do usuário.
-Você deve ser o mais sucinto possível em sua resposta.
+What must be explained to answer the question below? Describe the goal in one short
+line. No explanation.
 
-<PERGUNTA>
-{pergunta}
-</PERGUNTA>
-"""
+Question: {pergunta}
+
+Goal:"""
 
 PROMPT_QUERY_PONTOS_PRINCIPAIS = """
-Você é um especialista em Agronomia no estado de Santa Catarina. Você têm o papel de descrever brevemente os pontos principais do assunto abordado na pergunta do usuário.
-Você deve ser o mais sucinto possível em sua resposta.
+List, on one line, the main points a good answer to the question below should
+address. No sentences, no numbering.
 
-<PERGUNTA>
-{pergunta}
-</PERGUNTA>
-"""
+Question: {pergunta}
+
+Main points:"""
 
 PROMPT_QUERY_CONTEUDO_RESPOSTA = """
-Você é um especialista em Agronomia no estado de Santa Catarina. Você têm o papel de descrever brevemente o principal conteúdo que a resposta deve conter principal da pergunta do usuário.
-Você deve ser o mais sucinto possível em sua resposta.
+Describe in one line the kind of content that would answer the question below
+(a definition, a cause, a process, a comparison, an example...). No explanation.
 
-<PERGUNTA>
-{pergunta}
-</PERGUNTA>
-"""
+Question: {pergunta}
+
+Expected content:"""
 
 PROMPT_QUERY_INFORMACOES_RELEVANTES_SOBRE = """
-Você é um especialista em Agronomia no estado de Santa Catarina. Você têm o papel de descrever brevemente algumas informações relevantes sobre a pergunta do usuário.
-Você deve ser o mais sucinto possível em sua resposta.
+Which background information would help to explain the answer to the question below?
+Reply with one line of search terms. No sentences, no numbering.
 
-<PERGUNTA>
-{pergunta}
-</PERGUNTA>
+Question: {pergunta}
+
+Background terms:"""
+
+PROMPT_RESUMO_HISTORICO = """
+Below is a previous exchange between an assistant and a user. Summarize it briefly,
+keeping the topics discussed and the facts already established. Use only the content
+of the exchange.
+
+<history>
+{historico}
+</history>
 """
+
+PROMPT_AVALIAR_CONTEXTO = """
+You are a context grader. Decide whether the context below is useful to answer the
+question. Answer with 'yes' or 'no'.
+
+<context>
+{contexto}
+</context>
+
+<question>
+{pergunta}
+</question>
+"""
+
+# Expansão de consulta em três eixos (modo --sub-queries tres)
+PROMPT_EXP_ASSUNTO = """
+What is the main subject of the question below?
+
+Reply with one line of search terms: the key concepts and entities. No sentence, no
+explanation, no numbering.
+
+Question: {pergunta}
+
+Search terms:"""
+
+PROMPT_EXP_SINONIMOS = """
+Which alternative terms could be used to search for the question below?
+
+Reply with one line: synonyms, related technical terms, and plain-language wording for
+the concepts in the question. No sentence, no explanation, no numbering.
+
+Question: {pergunta}
+
+Alternative terms:"""
+
+PROMPT_EXP_TOPICOS = """
+Which topics must an explanation of the question below cover?
+
+Reply with one line of search terms naming those topics — causes, mechanisms,
+processes or effects involved. No sentence, no explanation, no numbering.
+
+Question: {pergunta}
+
+Topics:"""
+
+PROMPTS = {
+    "PROMPT_GRADER": PROMPT_GRADER,
+    "PROMPT_GRADER_MMR": PROMPT_GRADER_MMR,
+    "PROMPT_ANSWER": PROMPT_ANSWER,
+    "PROMPT_ANSWER_WITHOUT_HISTORY": PROMPT_ANSWER_WITHOUT_HISTORY,
+    "PROMPT_ANSWER_FAULT": PROMPT_ANSWER_FAULT,
+    "PROMPT_QUERY_ASSUNTO": PROMPT_QUERY_ASSUNTO,
+    "PROMPT_QUERY_OBJETIVO": PROMPT_QUERY_OBJETIVO,
+    "PROMPT_QUERY_PONTOS_PRINCIPAIS": PROMPT_QUERY_PONTOS_PRINCIPAIS,
+    "PROMPT_QUERY_CONTEUDO_RESPOSTA": PROMPT_QUERY_CONTEUDO_RESPOSTA,
+    "PROMPT_QUERY_INFORMACOES_RELEVANTES_SOBRE": PROMPT_QUERY_INFORMACOES_RELEVANTES_SOBRE,
+    "PROMPT_REVIEW": PROMPT_REVIEW,
+    "PROMPT_FALLBACK": PROMPT_FALLBACK,
+    "PROMPT_RESUMO_HISTORICO": PROMPT_RESUMO_HISTORICO,
+    "PROMPT_AVALIAR_CONTEXTO": PROMPT_AVALIAR_CONTEXTO,
+}
+PROMPTS_EXPANSAO = (PROMPT_EXP_ASSUNTO, PROMPT_EXP_SINONIMOS, PROMPT_EXP_TOPICOS)

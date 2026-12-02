@@ -1369,7 +1369,9 @@ def retrieve_docs_mmr_node(state: GraphState, vectorstore: FAISS, k_docs: int = 
         url = f"https://sistemas.epagri.sc.gov.br/sedimob/consulta.action?subFuncao=consultaDiagnostico&cdEstrutura={arquivo.replace('.txt','')}&isEdicao=N&epagriTEC=S"
         descricao = _internal_extrair_descricao(doc.page_content)
         full_content = f"Title: {titulo}\n\nDescription: {descricao}"
-        proc_docs.append(Document(page_content=full_content, metadata={"source": url}))
+        # title na metadata, como nas outras estratégias: só é lido na montagem
+        # das fontes e na medição; a geração não muda
+        proc_docs.append(Document(page_content=full_content, metadata={"source": url, "title": titulo}))
     
     new_history = state.chat_history
     if len(new_history)> 2:

@@ -35,6 +35,7 @@ import argparse
 import json
 import os
 import random
+import re
 import statistics
 import time
 import uuid
@@ -390,6 +391,22 @@ def _sub_queries_node(
     for i, c in enumerate(consultas):
         print(f"    [{i}] {c[:110]}")
     return {"sub_queries_embedded": vetores, "sub_queries_str": consultas}
+
+
+_LINHA_TITULO = re.compile(r"\s*(?:Title|Título):[ \t]*(.+)")
+
+
+def titulo_do_documento(doc: Document) -> Tuple[str, bool]:
+    """
+    Título da página de um documento entregue ao gerador e se ele veio da
+    metadata. Sem 'title' nem 'titulo' na metadata, usa a linha "Title: ..."
+    que os nós de recuperação escrevem no início do page_content.
+    """
+    titulo = doc.metadata.get("title") or doc.metadata.get("titulo")
+    if titulo:
+        return str(titulo), True
+    linha = _LINHA_TITULO.match(doc.page_content or "")
+    return (linha.group(1).strip() if linha else ""), False
 
 
 class ExecutorRAG:
@@ -776,16 +793,21 @@ class ExecutorRAG:
         # gen_answer_fault não marca o estado; o par "sem documentos + resposta
         # longa" é a assinatura dele, e é o que explica F1 0 com pipeline ok.
         veio_de_falha = bool(resposta) and not docs
-        titulos = [
-            str(d.metadata.get("title") or d.metadata.get("titulo") or "")
-            for d in docs
-        ]
+        # Documento sem título na metadata (a RS3 do repositório não gravava)
+        # zeraria o recall dele; o título sai do texto e a contagem fica no log.
+        titulos: List[str] = []
+        docs_sem_titulo = 0
+        for d in docs:
+            titulo, da_metadata = titulo_do_documento(d)
+            titulos.append(titulo)
+            docs_sem_titulo += 0 if da_metadata else 1
         return {
             "answer": resposta,
             "search_method": estado.get("search_method"),
             "n_docs": len(docs),
             "veio_de_falha": veio_de_falha,
             "titulos": titulos,
+            "docs_sem_titulo": docs_sem_titulo,
         }
 
     # ------------------------------------------------------------ avaliação --
@@ -970,6 +992,7 @@ def criar_funcao_objetivo(
                     "veio_de_falha": saida.get("veio_de_falha"),
                     "search_method": saida.get("search_method"),
                     "n_docs": saida.get("n_docs"),
+                    "docs_sem_titulo": saida.get("docs_sem_titulo"),
                     **detalhe,
                 }
             )

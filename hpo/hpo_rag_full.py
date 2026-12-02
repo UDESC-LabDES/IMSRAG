@@ -397,6 +397,48 @@ def _sub_queries_node(
     return {"sub_queries_embedded": vetores, "sub_queries_str": consultas}
 
 
+_ESTRATEGIAS = {"similarity_threshold": "RS1", "Similarity": "RS2", "mmr": "RS3"}
+
+
+def estrategia_final(saida: Dict[str, Any]) -> str:
+    """De onde veio a resposta: RS1, RS2, RS3, recusa ou reprovada."""
+    if saida.get("recusa"):
+        return "recusa"
+    if saida.get("reprovada"):
+        return "reprovada"
+    metodo = saida.get("search_method")
+    return _ESTRATEGIAS.get(metodo, str(metodo or "desconhecida"))
+
+
+def percentil(valores: List[float], q: float) -> Optional[float]:
+    """Percentil q (0–1) com interpolação linear, como o padrão do numpy."""
+    ordenados = sorted(valores)
+    if not ordenados:
+        return None
+    posicao = (len(ordenados) - 1) * q
+    i = int(posicao)
+    if i + 1 >= len(ordenados):
+        return ordenados[-1]
+    return ordenados[i] + (ordenados[i + 1] - ordenados[i]) * (posicao - i)
+
+
+def resumo_latencia(registros: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Mediana e percentil 90 da latência, no total e por estratégia final."""
+    def estatisticas(valores: List[float]) -> Dict[str, Any]:
+        return {"n": len(valores), "mediana_s": percentil(valores, 0.5),
+                "p90_s": percentil(valores, 0.9)}
+
+    com_latencia = [r for r in registros if r.get("latencia_s") is not None]
+    por_estrategia: Dict[str, List[float]] = {}
+    for r in com_latencia:
+        por_estrategia.setdefault(r.get("estrategia_final") or "desconhecida",
+                                  []).append(r["latencia_s"])
+    return {
+        "total": estatisticas([r["latencia_s"] for r in com_latencia]),
+        "por_estrategia": {nome: estatisticas(v) for nome, v in sorted(por_estrategia.items())},
+    }
+
+
 _LINHA_TITULO = re.compile(r"\s*(?:Title|Título):[ \t]*(.+)")
 
 
@@ -494,7 +536,38 @@ class ExecutorRAG:
 
     # ------------------------------------------------- registro por pergunta --
     def _iniciar_registro(self) -> None:
-        self._registro = {"docs_ultima_geracao": None, "revisoes": []}
+        self._registro = {"docs_ultima_geracao": None, "revisoes": [], "tempos": {},
+                          "caminho": [], "grading": []}
+
+    def _cronometrar(self, nome: str, no, ao_terminar=None):
+        """
+        Envolve um nó do grafo: soma o tempo e conta as chamadas por nome de nó,
+        e anota o nó no caminho da pergunta. `ao_terminar(state, resultado)`
+        registra o que o nó devolveu (usado no grading).
+        """
+        def cronometrado(state):
+            inicio = time.perf_counter()
+            try:
+                resultado = no(state)
+            finally:
+                soma, chamadas = self._registro["tempos"].get(nome, (0.0, 0))
+                self._registro["tempos"][nome] = (soma + time.perf_counter() - inicio,
+                                                  chamadas + 1)
+                self._registro["caminho"].append(nome)
+            if ao_terminar is not None:
+                ao_terminar(state, resultado)
+            return resultado
+        return cronometrado
+
+    def _registrar_grading(self, state, resultado) -> None:
+        """Títulos aprovados e nota de cada documento, por estratégia."""
+        resultado = resultado or {}
+        self._registro["grading"].append({
+            "estrategia": state.search_method,
+            "aprovados": [titulo_do_documento(d)[0] for d in resultado.get("documents") or []],
+            "notas": [{"titulo": titulo_do_documento(d)[0], "nota": nota}
+                      for d, nota in resultado.get("docs_avaliados") or []],
+        })
 
     def _no_geracao(self, no):
         """Guarda os documentos que o gerador recebeu (o T da resposta reprovada)."""
@@ -771,17 +844,22 @@ class ExecutorRAG:
             )
 
         wf = StateGraph(GraphState)
-        wf.add_node("get_model", create_model_node)
-        wf.add_node("retrieve_docs_sim", no_sim)
-        wf.add_node("retrieve_docs_threshold", no_threshold)
-        wf.add_node("retrieve_docs_mmr", no_mmr)
-        wf.add_node("grading", no_grading)
-        wf.add_node("reset_answer_field", reset_answer)
-        wf.add_node("gen_response_fault", gen_answer_fault)
-        wf.add_node("gen_subqueries", no_subqueries)
-        wf.add_node("gen_resp_without_hist",
-                    self._no_geracao(generate_answer_without_history), defer=True)
-        wf.add_node("choice_gen", gen_choice_state, defer=True)
+
+        def adicionar(nome, no, ao_terminar=None, **opcoes):
+            # todo nó passa pelo cronômetro: tempo e chamadas por nó, e o caminho
+            wf.add_node(nome, self._cronometrar(nome, no, ao_terminar), **opcoes)
+
+        adicionar("get_model", create_model_node)
+        adicionar("retrieve_docs_sim", no_sim)
+        adicionar("retrieve_docs_threshold", no_threshold)
+        adicionar("retrieve_docs_mmr", no_mmr)
+        adicionar("grading", no_grading, self._registrar_grading)
+        adicionar("reset_answer_field", reset_answer)
+        adicionar("gen_response_fault", gen_answer_fault)
+        adicionar("gen_subqueries", no_subqueries)
+        adicionar("gen_resp_without_hist", self._no_geracao(generate_answer_without_history),
+                  defer=True)
+        adicionar("choice_gen", gen_choice_state, defer=True)
 
         wf.add_edge(START, "get_model")
         wf.add_edge("get_model", "reset_answer_field")
@@ -806,7 +884,7 @@ class ExecutorRAG:
         if self.review:
             # O cálculo das notas fica no nó (grava nota_cu e nota_ar no estado);
             # a aresta só decide a partir delas, com a mesma regra de antes.
-            wf.add_node("review", partial(review_notas_node, EMBEDDING_MODEL=emb))
+            adicionar("review", partial(review_notas_node, EMBEDDING_MODEL=emb))
             wf.add_edge("gen_resp_without_hist", "review")
             wf.add_conditional_edges(
                 "review",
@@ -832,6 +910,9 @@ class ExecutorRAG:
     # ----------------------------------------------------------- inferência --
     def responder(self, app, pergunta: str) -> Dict[str, Any]:
         """Equivalente à função `search` de model_for_tests_full, sem os prints de fonte."""
+        # Latência: da pergunta entrar no pipeline até a resposta sair, sem as
+        # métricas (calculadas depois, em avaliar).
+        inicio = time.perf_counter()
         config = {
             "configurable": {"thread_id": str(uuid.uuid4())},
             "recursion_limit": 100,
@@ -840,13 +921,14 @@ class ExecutorRAG:
         estado = app.invoke(
             {"question": pergunta, "model_id": self.modelo_gerador}, config
         )
+        latencia_s = time.perf_counter() - inicio
         resposta = estado.get("answer", "") or ""
         docs = estado.get("documents", []) or []
-        # gen_answer_fault não marca o estado; o par "sem documentos + resposta
-        # longa" é a assinatura dele, e é o que explica F1 0 com pipeline ok.
-        veio_de_falha = bool(resposta) and not docs
 
         recusa = bool(estado.get("recusa"))
+        # Mantido por compatibilidade com os logs antigos. Antes era inferido
+        # ("resposta sem documentos"); agora vem da marca de recusa do grafo.
+        veio_de_falha = recusa
         # Reprovada pelo resultado observado da última revisão (reprovou e não
         # houve recusa). Cobre o ramo else de gen_answer_fault e a saída direta
         # para END que o grafo do repositório tem: a revisão reprova na RS1 ou
@@ -872,7 +954,7 @@ class ExecutorRAG:
             titulo, da_metadata = titulo_do_documento(d)
             titulos.append(titulo)
             docs_sem_titulo += 0 if da_metadata else 1
-        return {
+        saida = {
             "answer": resposta,
             "search_method": estado.get("search_method"),
             "n_docs": len(docs),
@@ -882,7 +964,22 @@ class ExecutorRAG:
             "reprovada": reprovada,
             "titulos": titulos,
             "docs_sem_titulo": docs_sem_titulo,
+            "latencia_s": latencia_s,
+            "tempos_nos": {nome: {"soma_s": soma, "chamadas": chamadas}
+                           for nome, (soma, chamadas) in self._registro["tempos"].items()},
+            "caminho": list(self._registro["caminho"]),
+            "aprovados_por_estrategia": [
+                {"estrategia": g["estrategia"], "titulos": g["aprovados"]}
+                for g in self._registro["grading"]],
+            "notas_avaliador": [
+                {"estrategia": g["estrategia"], "documentos": g["notas"]}
+                for g in self._registro["grading"]],
+            "nota_cu": estado.get("nota_cu"),
+            "nota_ar": estado.get("nota_ar"),
+            "revisoes": revisoes,
         }
+        saida["estrategia_final"] = estrategia_final(saida)
+        return saida
 
     # ------------------------------------------------------------ avaliação --
     def nota_juiz(self, pergunta: str, resposta: str, ground_truth: str) -> float:
@@ -1005,9 +1102,15 @@ def criar_funcao_objetivo(
     rotulo: str = "hpo",
     contexto: Optional[Dict[str, Any]] = None,
     abortar_se_tudo_falhar: bool = True,
+    cache_limpo_por_pergunta: bool = False,
 ):
     """
     Devolve uma função objetivo(params) -> (score, resumo), com log por pergunta.
+
+    `cache_limpo_por_pergunta` (validação): o cache de notas do grader começa
+    vazio a cada pergunta e não lê nem grava o disco. Dentro da pergunta ele
+    continua valendo, porque isso faz parte do pipeline. Sem isso, a latência
+    medida sairia menor que a real.
 
     `contexto` é um dicionário mutável que o otimizador atualiza com o parâmetro
     e a geração correntes; esses campos entram no JSONL e são o que permite ao
@@ -1037,12 +1140,16 @@ def criar_funcao_objetivo(
         respostas: List[str] = []
         referencias: List[List[str]] = []
         zerar: List[bool] = []
+        grading = getattr(executor, "grading_node", None)
+        cache_da_busca = grading.cache if grading is not None else None
 
         for item in amostra:
             tentativas = max(1, 1 + getattr(executor, "retentativas_questao", 0))
             score, detalhe, saida = 0.0, {}, {}
             for tentativa in range(1, tentativas + 1):
                 inicio_questao = time.perf_counter()
+                if cache_limpo_por_pergunta and grading is not None:
+                    grading.cache = CacheNotas(None)   # vazio e só em memória
                 try:
                     saida = executor.responder(app, item["question"])
                     score, detalhe = executor.avaliar(
@@ -1091,6 +1198,16 @@ def criar_funcao_objetivo(
                 "n_docs": saida.get("n_docs"),
                 "n_docs_entregues": saida.get("n_docs_entregues"),
                 "docs_sem_titulo": saida.get("docs_sem_titulo"),
+                "estrategia_final": saida.get("estrategia_final"),
+                "latencia_s": saida.get("latencia_s"),
+                "tempos_nos": saida.get("tempos_nos"),
+                "caminho": saida.get("caminho"),
+                "resposta": saida.get("answer"),
+                "aprovados_por_estrategia": saida.get("aprovados_por_estrategia"),
+                "notas_avaliador": saida.get("notas_avaliador"),
+                "nota_cu": saida.get("nota_cu"),
+                "nota_ar": saida.get("nota_ar"),
+                "revisoes": saida.get("revisoes"),
                 **detalhe,
             }
             if not eli5:
@@ -1126,6 +1243,9 @@ def criar_funcao_objetivo(
                 bruta = (saida.get("answer") or "").replace("\n", " | ")
                 print(f"      resposta crua: {bruta[:240]!r}"
                       if bruta.strip() else "      resposta crua: VAZIA")
+
+        if grading is not None:
+            grading.cache = cache_da_busca   # devolve o cache da rodada
 
         # Falha total quase sempre é configuração (modelo recusando um parâmetro,
         # Ollama fora do ar, índice incompatível) — não faz sentido queimar as
@@ -1200,6 +1320,8 @@ def criar_funcao_objetivo(
                                   if registros else 0.0),
             **{f"{k}_medio": statistics.fmean(v) for k, v in extras.items() if v},
             "metricas": metricas,
+            "latencia": resumo_latencia(registros),
+            "cache_limpo_por_pergunta": cache_limpo_por_pergunta,
             "bertscore_config": bertscore.info() if bertscore is not None else None,
             "duracao_s": time.perf_counter() - inicio,
             "perguntas": registros,
@@ -1232,6 +1354,14 @@ def criar_funcao_objetivo(
             f"| recall do ouro={resumo['recall_ouro_medio']:.4f} "
             f"| erro padrão={erro_padrao:.4f} em {resumo['duracao_s']/60:.1f} min"
         )
+        latencia = resumo["latencia"]["total"]
+        if latencia["n"]:
+            print(f"    -> latência por pergunta: mediana {latencia['mediana_s']:.0f}s, "
+                  f"p90 {latencia['p90_s']:.0f}s | "
+                  + ", ".join(f"{nome} {e['n']}x med {e['mediana_s']:.0f}s"
+                              for nome, e in resumo["latencia"]["por_estrategia"].items())
+                  + (" | cache do grader limpo a cada pergunta"
+                     if cache_limpo_por_pergunta else ""))
         # O diagnóstico que importa quando o F1 está baixo:
         if resumo["recall_ouro_medio"] < 0.3 and resumo["f1_medio"] < 0.3:
             print(
@@ -1881,6 +2011,11 @@ def parse_args() -> argparse.Namespace:
                    help="JSON com as notas (padrão: <saida-dir>/cache_grading.json)")
     p.add_argument("--sem-cache-grading", action="store_true",
                    help="Mantém o cache só em memória, sem persistir")
+    p.add_argument("--cache-limpo-na-validacao", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="No holdout, o cache de notas do grader começa vazio a cada "
+                        "pergunta e não lê do disco (dentro da pergunta ele vale), "
+                        "para a latência medida ser a real. Ligado por padrão")
     p.add_argument("--timeout-geracao", type=float, default=600.0,
                    help="Timeout (s) por chamada do gerador (sub-queries e resposta)")
     p.add_argument("--retentativas-questao", type=int, default=1,
@@ -2287,7 +2422,8 @@ def main() -> None:
             )
         print(f"\n{'='*70}\nValidação em {len(holdout)} questões disjuntas\n{'='*70}")
         objetivo_val = criar_funcao_objetivo(
-            executor, holdout, jsonl, rotulo="validacao", contexto=contexto_log
+            executor, holdout, jsonl, rotulo="validacao", contexto=contexto_log,
+            cache_limpo_por_pergunta=args.cache_limpo_na_validacao,
         )
         # As mesmas perguntas para todas: produção, a segunda referência (só no
         # ELI5: os limiares da rodada do Felipe) e o otimizado desta rodada.

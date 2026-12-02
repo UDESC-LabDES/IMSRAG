@@ -110,7 +110,8 @@ def monitor_recursos(func):
 from pydantic import BaseModel, Field
 import torch
 import asyncio
-from typing import List, Any, Dict, Tuple
+import math
+from typing import List, Any, Dict, Tuple, Optional
 from langchain_core.documents import Document
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 # from langchain_huggingface import ChatHuggingFace, HuggingFacePipeline
@@ -162,6 +163,10 @@ class GraphState(BaseModel):
     # True quando a revisão reprovou a resposta em todos os degraus e ela foi
     # entregue mesmo assim (ramo else de gen_answer_fault)
     reprovada: bool = False
+    # Notas da última revisão (RAGAS): Context Utilization e Answer Relevancy.
+    # None quando não houve revisão ou a nota não saiu.
+    nota_cu: Optional[float] = None
+    nota_ar: Optional[float] = None
 
 
 
@@ -842,10 +847,16 @@ def generate_answer_node(state: GraphState) -> Dict[str, Any]:
         new_history.append(AIMessage(fResp))
     return {"answer": fResp, "chat_history": new_history}
 
-@monitor_recursos
-def review_answer_node(state: GraphState, EMBEDDING_MODEL: str) -> str:
+# Notas mínimas da revisão (RAGAS) para a resposta ser aprovada.
+ANSWER_MINIMAL_SCORE = 0.900000
+MINIMAL_CONTEXT_UTIL = 0.900000
+
+
+def _notas_review(state: GraphState, EMBEDDING_MODEL: str) -> Tuple[Optional[float], Optional[float]]:
     """
-    Nó que avalia a resposta, verificando se a questão do usuário foi respondida.
+    Avalia a resposta com o RAGAS e devolve (nota_cu, nota_ar): Context
+    Utilization e Answer Relevancy. Uma nota fica None quando nenhuma tentativa
+    devolveu valor (exceção ou NaN).
     """
 
     ###Versão antiga: LLM-AS-A-JUDGE PURO
@@ -878,8 +889,6 @@ def review_answer_node(state: GraphState, EMBEDDING_MODEL: str) -> str:
     # else:
     #     return "sim"
     print("Reviewing answer...\n")
-    ANSWER_MINIMAL_SCORE = 0.900000
-    MINIMAL_CONTEXT_UTIL = 0.900000
     ### Nova versão com o RAGAs
     query = state.question
     response = state.answer
@@ -941,31 +950,29 @@ def review_answer_node(state: GraphState, EMBEDDING_MODEL: str) -> str:
     # response=response
     # )
     score_cont = ContextUtilization(llm=evaluator_llm)
-    graded = False
+    # Repete a chamada só quando ela falha (exceção) ou volta sem nota (NaN: o
+    # RAGAS não conseguiu ler a saída do LLM). Nota 0,00 é válida e vale: antes,
+    # ela era tratada como erro, o que dava novas chances a respostas ruins.
+    nota_ar = None
     mx_retries_eval = 3
     retries_ev = 0
     sample = SingleTurnSample(user_input= query, response=response)
-    while not graded and retries_ev <= mx_retries_eval:
+    while nota_ar is None and retries_ev <= mx_retries_eval:
         try:
-            results = {"answer_relevancy": float(scorer.single_turn_score(sample))}
-            print(results)
+            valor = float(scorer.single_turn_score(sample))
+            print({"answer_relevancy": valor})
             # result_abr = clarity_metric.score(response=sample.response, llm=evaluator_llm)
             # print(result_abr)
         except Exception as e:
             print(f"    -> ERRO RAGAs: Falha ao executar 'score': {e}")
-            results = {}
-        if not results:
+            valor = None
+        if valor is None or math.isnan(valor):
             retries_ev += 1
             print(f"Retry: {retries_ev}")
         else:
-            compare = f"{results['answer_relevancy']:.2f}"
-            if compare == "0.00":
-                retries_ev += 1
-            else:
-                graded = True
+            nota_ar = valor
 
 
-    average_context_util = 0.0
     max_retries = 5
     model_id = state.model_id
     chat = OllamaLLM(
@@ -979,23 +986,23 @@ def review_answer_node(state: GraphState, EMBEDDING_MODEL: str) -> str:
     context = ""
     for d in documents:
         context += d.page_content
-    grad_cont = False
+    # Mesma regra do Answer Relevancy: repete só em exceção ou NaN.
+    nota_cu = None
     ret_cont = 0
     mx_ret_cont = 5
     s_cont = SingleTurnSample(user_input=query, response=response, retrieved_contexts=[context])
-    while not grad_cont and ret_cont <= mx_ret_cont:
+    while nota_cu is None and ret_cont <= mx_ret_cont:
         try:
-            average_context_util = score_cont.single_turn_score(s_cont)
-            print(average_context_util)
+            valor = float(score_cont.single_turn_score(s_cont))
+            print(valor)
         except Exception as e:
             print(f"    -> ERRO RAGAs: Falha ao executar 'score': {e}")
-            average_context_util = 0.0
-        cmp_cont = f"{average_context_util:.2f}"
-        if cmp_cont=="0.00":
+            valor = None
+        if valor is None or math.isnan(valor):
             ret_cont += 1
             print(f"Retry: {ret_cont}")
         else:
-            grad_cont = True
+            nota_cu = valor
     # if results['answer_relevancy']:
     #     cmp = f"{results['answer_relevancy']:.2f}"
     # else:
@@ -1145,36 +1152,60 @@ def review_answer_node(state: GraphState, EMBEDDING_MODEL: str) -> str:
     # except Exception as e:
     #     print(f"    -> ERRO RAGAs: Falha ao executar 'evaluate': {e}")
     #     results_context = {}
-    score = 0.0
     print("\n\nResultados Avaliacao\n\n")
-    try:
-        print(results)
-        print(f"context_util_score: {average_context_util}\n")
-        # print(results_context)
-        # score_cont_util = results_context['context_utilization']
-        cm_b = f"{MINIMAL_CONTEXT_UTIL:.6f}"
-        cm_a = f"{average_context_util:.6f}"
-        if cm_a >= cm_b:
-            score_rel = results['answer_relevancy']
-            if score_rel:
-                score = score_rel
+    print(f"answer_relevancy: {nota_ar}")
+    print(f"context_util_score: {nota_cu}\n")
+    return nota_cu, nota_ar
 
-    except KeyError:
-        print("    -> Aviso RAGAs: Métrica 'context_utilization' falhou e não foi encontrada.")
-    except Exception as e:
-        print(f"    -> Aviso RAGAs: Erro inesperado ao ler o score: {e}")
-    if score>0:
-        print(f"    -> Score de 'answer_relevancy': {score}")
-    else:
-        print(f"    -> Score de 'answer_relevancy' zerado devido Context Utilization abaixo do limiar!")
-    if score < ANSWER_MINIMAL_SCORE:
-        if state.search_method == "mmr":
-            return "não"
-        if state.search_method == "Similarity":
-            return "MMR"
-        return "Similarity"
-    else:
+
+def revisao_aprovada(nota_cu: Optional[float], nota_ar: Optional[float]) -> bool:
+    """
+    Regra de aprovação da revisão: CU e AR no mínimo 0,9. Nota que não saiu
+    (None) reprova, como antes, quando a falha virava 0.
+    """
+    if nota_cu is None or nota_ar is None:
+        return False
+    # CU comparada em texto com 6 casas, como no código original
+    if f"{nota_cu:.6f}" < f"{MINIMAL_CONTEXT_UTIL:.6f}":
+        return False
+    return nota_ar >= ANSWER_MINIMAL_SCORE
+
+
+def _rota_review(search_method: str, nota_cu: Optional[float], nota_ar: Optional[float]) -> str:
+    """Próximo passo depois da revisão: 'sim' encerra; senão, desce um degrau."""
+    if revisao_aprovada(nota_cu, nota_ar):
+        print(f"    -> Revisão aprovou (CU={nota_cu}, AR={nota_ar})")
         return "sim"
+    print(f"    -> Revisão reprovou (CU={nota_cu}, AR={nota_ar}; mínimos "
+          f"{MINIMAL_CONTEXT_UTIL} e {ANSWER_MINIMAL_SCORE})")
+    if search_method == "mmr":
+        return "não"
+    if search_method == "Similarity":
+        return "MMR"
+    return "Similarity"
+
+
+@monitor_recursos
+def review_answer_node(state: GraphState, EMBEDDING_MODEL: str) -> str:
+    """
+    Avalia a resposta e decide o próximo passo. É usada como aresta condicional
+    (model_for_tests_full.py), e aresta não grava no estado. Para ter nota_cu e
+    nota_ar no estado, use review_notas_node como nó e decidir_review como aresta.
+    """
+    nota_cu, nota_ar = _notas_review(state, EMBEDDING_MODEL)
+    return _rota_review(state.search_method, nota_cu, nota_ar)
+
+
+@monitor_recursos
+def review_notas_node(state: GraphState, EMBEDDING_MODEL: str) -> Dict[str, Any]:
+    """Nó de revisão: calcula CU e AR e grava as notas no estado."""
+    nota_cu, nota_ar = _notas_review(state, EMBEDDING_MODEL)
+    return {"nota_cu": nota_cu, "nota_ar": nota_ar}
+
+
+def decidir_review(state: GraphState) -> str:
+    """Aresta depois de review_notas_node: mesma decisão de review_answer_node."""
+    return _rota_review(state.search_method, state.nota_cu, state.nota_ar)
 
 
 def review_state(state:GraphState):

@@ -78,8 +78,8 @@ try:
         retrieve_docs_similarity_node,
         retrieve_docs_similarity_threshold_node,
         reset_answer,
-        review_answer_node,
-        review_state,
+        decidir_review,
+        review_notas_node,
         verificar_se_modelo_esta_ativo,
         _internal_extrair_descricao,
     )
@@ -687,7 +687,6 @@ class ExecutorRAG:
             fetch_k=int(params["fetch_k"]),
             lambda_mult=float(params["lambda_mult"]),
         )
-        no_review = partial(review_answer_node, EMBEDDING_MODEL=emb)
         no_grading = (
             self.grading_node.node
             if self.grading_node is not None
@@ -737,11 +736,13 @@ class ExecutorRAG:
         wf.add_edge("retrieve_docs_mmr", "grading")
         wf.add_edge("retrieve_docs_sim", "grading")
         if self.review:
-            wf.add_node("review", review_state)
+            # O cálculo das notas fica no nó (grava nota_cu e nota_ar no estado);
+            # a aresta só decide a partir delas, com a mesma regra de antes.
+            wf.add_node("review", partial(review_notas_node, EMBEDDING_MODEL=emb))
             wf.add_edge("gen_resp_without_hist", "review")
             wf.add_conditional_edges(
                 "review",
-                no_review,
+                decidir_review,
                 {
                     "não": "gen_response_fault",
                     "MMR": "retrieve_docs_mmr",

@@ -86,6 +86,31 @@ DECIMAIS: Dict[str, int] = {
 
 LIMITES: Dict[str, Tuple[float, float]] = dict(SEQUENCIA_PARAMETROS)
 
+# Degraus do corte do grader. As notas do grader são quase discretas: no cache
+# da rodada antiga só aparecem 0; 0,3; 0,4; ...; 0,9 e 1,0. Entre dois degraus, o
+# corte aprova exatamente os mesmos documentos, então avaliar 0,62 e 0,58 é
+# repetir a mesma configuração.
+DEGRAUS_GRADING: Tuple[float, ...] = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
+
+
+def arredondar_grading(valor: float) -> float:
+    """Degrau mais próximo de DEGRAUS_GRADING; no empate, o de cima (0,55 -> 0,6)."""
+    # distância arredondada para o empate não depender de ruído de ponto flutuante
+    return min(DEGRAUS_GRADING, key=lambda d: (round(abs(d - float(valor)), 9), -d))
+
+
+def params_efetivos(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Cópia de `params` com o valor que de fato vale na avaliação."""
+    efetivos = dict(params)
+    if "grading_aprovacao" in efetivos:
+        efetivos["grading_aprovacao"] = arredondar_grading(efetivos["grading_aprovacao"])
+    return efetivos
+
+
+def dentro_dos_limites(params: Dict[str, Any], nomes: List[str]) -> bool:
+    """Se todos os `nomes` de `params` estão dentro de LIMITES."""
+    return all(LIMITES[n][0] <= float(params[n]) <= LIMITES[n][1] for n in nomes)
+
 # Rótulos para os gráficos.
 ROTULOS: Dict[str, str] = {
     "temperature": "temperature (geração)",

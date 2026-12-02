@@ -74,7 +74,7 @@ O [run_hpo_eli5.sh](run_hpo_eli5.sh) cobre todas as etapas. Ele pula download, c
 | `TRIALS_LIMIARES` / `TRIALS_TOPK` / `TRIALS_LLM` | 25 / 20 / 25 | Avaliações por estágio |
 | `CONFIRMAR` / `VALIDAR` | 30 / 100 | Questões da confirmação e do holdout final |
 | `MARGEM` | 1.0 | Múltiplo do erro padrão exigido para trocar de líder |
-| `LIMITES` | `threshold_similarity=0.65,0.85` | Faixa de busca, medida com `diag_recuperacao.py` |
+| `LIMITES` | `threshold_similarity=0.65,0.78` | Faixa de busca; recalcule com `diag_recuperacao.py` no servidor antes da rodada |
 | `REVIEW` | 1 | Liga o review com RAGAS |
 | `MIN_QUESTAO` | 1.5 | Minutos por questão usados na estimativa de custo |
 | `RETOMAR` | 0 | Continua do checkpoint (use com `DATA=<data do início>`) |

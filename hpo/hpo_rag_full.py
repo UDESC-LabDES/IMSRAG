@@ -125,8 +125,10 @@ from espaco_busca import (  # noqa: E402
     LIMITES,
     PARAMETROS_BASE,
     SEQUENCIA_PARAMETROS,
+    dentro_dos_limites,
     eh_inteiro,
     estagio_de,
+    params_efetivos,
 )
 from grading_paralelo import CacheNotas, ConfigGrading, GradingParalelo  # noqa: E402
 from metrica_bertscore import AvaliadorBERTScore  # noqa: E402
@@ -1019,8 +1021,10 @@ def criar_funcao_objetivo(
     """
     from metricas_eli5 import METRICA_PARA_CHAVE, limpar_resposta
 
-    def objetivo(params: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
+    def objetivo(params_propostos: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
         inicio = time.perf_counter()
+        # grading_aprovacao vale no degrau mais próximo; os dois valores vão ao log
+        params = params_efetivos(params_propostos)
         executor.instalar_llm(params)
         app = executor.construir_grafo(params)
         eli5 = getattr(executor, "dataset", "hotpot") == "eli5"
@@ -1180,6 +1184,8 @@ def criar_funcao_objetivo(
             "rotulo": rotulo,
             "param_otimizado": (contexto or {}).get("param_otimizado"),
             "geracao": (contexto or {}).get("geracao"),
+            "grading_aprovacao_proposto": params_propostos.get("grading_aprovacao"),
+            "grading_aprovacao_efetivo": params.get("grading_aprovacao"),
             "metrica_score": metrica,
             "score_medio": media,
             "desvio": desvio,
@@ -1303,10 +1309,11 @@ class OtimizadorSequencialWarmStart:
         return round(self.rng.uniform(inferior, superior), DECIMAIS.get(nome, 3))
 
     def _chave(self, params: Dict[str, Any]) -> str:
+        # valor efetivo: grading_aprovacao no degrau, como no otimizador bayesiano
         return json.dumps(
             {
                 k: (round(v, DECIMAIS.get(k, 3)) if isinstance(v, float) else v)
-                for k, v in sorted(params.items())
+                for k, v in sorted(params_efetivos(params).items())
             },
             sort_keys=True,
         )
@@ -1552,7 +1559,11 @@ class OtimizadorEmEstagios:
         return None
 
     def _avaliar(self, params: Dict[str, Any]) -> Tuple[float, float]:
-        chave = self._chave(params)
+        # A chave usa o valor efetivo (grading_aprovacao no degrau): propostas
+        # equivalentes reaproveitam a mesma avaliação. O objetivo recebe o
+        # proposto, arredonda e grava os dois.
+        efetivos = params_efetivos(params)
+        chave = self._chave(efetivos)
         if chave in self._cache:
             em_cache = self._score_na_metrica(self._cache[chave])
             if em_cache is not None:
@@ -1564,7 +1575,7 @@ class OtimizadorEmEstagios:
         self._cache[chave] = {"score": score, "erro_padrao": erro_padrao,
                               "metrica": resumo.get("metrica_score"),
                               "metricas": resumo.get("metricas") or {}}
-        self.historico.append({"params": dict(params), **resumo})
+        self.historico.append({"params": efetivos, **resumo})
         self._salvar()
         return score, erro_padrao
 
@@ -1624,7 +1635,8 @@ class OtimizadorEmEstagios:
             medida = self._score_na_metrica(registro)
             if medida is not None and \
                     all(params.get(k) == v for k, v in congelados_fora.items()) and \
-                    all(k in params for k in nomes_params):
+                    all(k in params for k in nomes_params) and \
+                    dentro_dos_limites(params, nomes_params):
                 bo.registrar({k: params[k] for k in nomes_params}, *medida)
         if bo.X:
             print(f"[i] {len(bo.X)} observação(ões) deste estágio vieram do checkpoint.")
@@ -1634,7 +1646,16 @@ class OtimizadorEmEstagios:
         print(f"\n[warm-start] {valores_producao}")
         self.contexto.update({"param_otimizado": nome, "geracao": 0})
         score_producao, ep_producao = self._avaliar({**self.frozen_params, **valores_producao})
-        bo.registrar(valores_producao, score_producao, ep_producao)
+        # Produção fora da faixa de busca (ex.: limiar 0.9 com faixa 0.65–0.78):
+        # o GP a registraria grampeada na borda, como se 0.78 tivesse dado o score
+        # de 0.9 — e com 0.9 a RS1 não aprova nada, comportamento diferente do de
+        # 0.78. Ela segue como referência (líder inicial e confirmação), fora do GP.
+        producao_no_gp = dentro_dos_limites(valores_producao, nomes_params)
+        if producao_no_gp:
+            bo.registrar(valores_producao, score_producao, ep_producao)
+        else:
+            print("[i] Produção fora da faixa de busca: avaliada só como referência "
+                  "(líder inicial e confirmação); não entra no GP.")
 
         melhor_valores, melhor_score, melhor_ep = valores_producao, score_producao, ep_producao
 
@@ -1642,12 +1663,17 @@ class OtimizadorEmEstagios:
             sugestao = bo.sugerir()
             self.contexto.update({"param_otimizado": nome, "geracao": trial})
             print(f"\n[{nome} {trial}/{n_trials}] {sugestao}")
+            # o GP registra o ponto que propôs; o líder guarda o valor efetivo
+            efetiva = params_efetivos(sugestao)
+            if efetiva != sugestao:
+                print(f"    grading_aprovacao {sugestao['grading_aprovacao']} -> "
+                      f"{efetiva['grading_aprovacao']} (degrau efetivo)")
             score, erro_padrao = self._avaliar({**self.frozen_params, **sugestao})
             bo.registrar(sugestao, score, erro_padrao)
 
             limiar = self.margem * max(erro_padrao, melhor_ep)
             if score > melhor_score + limiar:
-                melhor_score, melhor_ep, melhor_valores = score, erro_padrao, sugestao
+                melhor_score, melhor_ep, melhor_valores = score, erro_padrao, efetiva
                 print(f"    novo líder (score {score:.4f})")
             elif score > melhor_score:
                 print(f"    (+{score - melhor_score:.4f} não supera a margem "
@@ -1657,6 +1683,7 @@ class OtimizadorEmEstagios:
             "estagio": nome,
             "metrica": self._metrica,
             "valores_producao": valores_producao,
+            "producao_no_gp": producao_no_gp,
             "melhor_na_busca": melhor_valores,
             "score_busca": melhor_score,
             "score_producao_busca": score_producao,
@@ -1941,7 +1968,8 @@ def aplicar_limites(limites: Optional[List[str]]) -> None:
         fora = producao is not None and not (lo <= producao <= hi)
         print(f"[i] Limites de {nome}: {antigo} -> ({lo}, {hi})"
               + (f". O valor de produção ({producao}) fica FORA da faixa: o warm-start "
-                 "ainda o avalia, e o GP o registra na borda mais próxima." if fora else ""))
+                 "ainda o avalia, como referência (líder inicial e confirmação), mas ele "
+                 "não entra no GP do otimizador bayesiano." if fora else ""))
 
 
 def aplicar_fixados(fixados: Optional[List[str]]) -> None:

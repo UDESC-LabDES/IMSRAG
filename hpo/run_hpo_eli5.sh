@@ -67,11 +67,14 @@ REVIEW="${REVIEW:-1}"
 # Estimativa de custo. NÃO MEDIDO para resposta longa: rode o piloto e ajuste.
 MIN_QUESTAO="${MIN_QUESTAO:-1.5}"
 
-# Faixa útil do limiar, medida pelo diag_recuperacao.py neste índice: as
-# relevâncias do e5 ficam entre ~0.67 e ~0.84 (ouro 0.68–0.84, ruído 0.68–0.82).
-# Abaixo de 0.65 nada é cortado; acima de 0.85 tudo é. Fora dessa faixa o GP gasta
-# trials onde nada muda. Reveja se trocar o embedding ou o corpus.
-LIMITES="${LIMITES:-threshold_similarity=0.65,0.85}"
+# Faixa útil do limiar da RS1. Na rodada antiga, o diag_recuperacao.py mediu as
+# relevâncias do e5 entre ~0.67 e ~0.84 (ouro 0.68–0.84, ruído 0.68–0.82): abaixo
+# de 0.65 nada é cortado, e perto do topo quase tudo é. Fora da faixa útil o GP
+# gasta trials onde nada muda.
+# ANTES DA RODADA: recalcule a faixa com o diag_recuperacao.py no servidor, no
+# índice que será usado, e ajuste aqui (LIMITES=threshold_similarity=MIN,MAX).
+# O valor de produção (0.9) fica fora da faixa: é avaliado só como referência.
+LIMITES="${LIMITES:-threshold_similarity=0.65,0.78}"
 
 # Cada estágio é julgado pelo que controla: limiares e topk pelo F1 de contexto
 # (páginas certas entregues ao gerador), llm pelo BERTScore. "por_estagio" faz uma

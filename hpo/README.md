@@ -28,6 +28,18 @@ download ELI5/KILT → corpus (páginas-ouro + distratoras) → chunking + FAISS
 
 > Não há `requirements.txt`; a lista acima saiu dos imports do código. As pastas `data/` e `bd/` estão no `.gitignore` e são criadas pelo pipeline.
 
+### Módulos da raiz do repositório
+
+Dentro do repositório IMSRAG, o HPO fica em `hpo/` e usa o `GraphState_full.py`, o `prompts.py` e o `extract_functions.py` da raiz, os mesmos da produção. Para rodar os scripts a partir de `hpo/`, a raiz precisa estar no `PYTHONPATH`:
+
+```bash
+cd hpo
+export PYTHONPATH="$(git rev-parse --show-toplevel)"
+python3 hpo_rag_full.py --dataset eli5 --prompts projeto ...
+```
+
+O `run_hpo_eli5.sh` faz isso sozinho. Use `--prompts projeto`: com o `GraphState_full.py` do repositório, `--prompts eli5` para com erro, porque os prompts do `prompts_eli5.py` já são os do `prompts.py`.
+
 ## Início rápido
 
 ```bash
@@ -41,7 +53,7 @@ python3 build_faiss_hotpot.py --corpus-jsonl data/eli5/eli5_corpus.jsonl \
     --itens-jsonl data/eli5/eli5-dev-kilt.jsonl --emb 4 \
     --chunk-size 500 --chunk-overlap 80 --device cuda \
     --saida bd/faiss_eli5_corpus_multilingual-e5-large_chunk500o80
-python3 hpo_rag_full.py --dataset eli5 --metrica rougel --review \
+python3 hpo_rag_full.py --dataset eli5 --metrica rougel --review --prompts projeto \
     --faiss-path bd/faiss_eli5_corpus_multilingual-e5-large_chunk500o80 \
     --estagios limiares --trials limiares=1 --subamostra 4 \
     --saida-dir logs_hpo_eli5/piloto

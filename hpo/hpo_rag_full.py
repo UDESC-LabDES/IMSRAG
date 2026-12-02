@@ -147,6 +147,16 @@ def aplicar_prompts(qual: str) -> None:
         if getattr(gs, "PROMPTS_EXPANSAO", ()):
             _PROMPTS_EXPANSAO = tuple(gs.PROMPTS_EXPANSAO)
         return
+    # GraphState_full do repositório oficial: prompts fixos em prompts.py e
+    # expansão em 3 eixos em gs.PROMPTS_EXPANSAO. Uma fonte de verdade só.
+    if qual == "projeto":
+        expansao = tuple(getattr(gs, "PROMPTS_EXPANSAO", ()) or ())
+        if not expansao:
+            raise SystemExit("GraphState_full sem PROMPTS_EXPANSAO: o modo 'tres' "
+                             "usaria os prompts de expansão do HotpotQA.")
+        _PROMPTS_EXPANSAO = expansao
+        print(f"[prompts] repositório: prompts.py + {len(expansao)} prompts de expansão")
+        return
     # GraphState_full antigo: sobrescreve os globais por fora, como antes.
     if qual == "hotpot":
         aplicar_prompts_hotpot()
@@ -245,11 +255,13 @@ def _retrieve_threshold_corrigido(
     for doc in aprovados.values():
         titulo = doc.metadata.get("titulo", "Sem título")
         descricao = _internal_extrair_descricao(doc.page_content)
+        # Sem formatar_documento (GraphState_full do repositório), usa o mesmo
+        # formato das RS2 e RS3 do repositório: rótulos em inglês, como os prompts.
         proc_docs.append(
             Document(
                 page_content=(gs.formatar_documento(titulo, descricao)
                               if hasattr(gs, "formatar_documento")
-                              else f"Título: {titulo}\n\nDescrição: {descricao}"),
+                              else f"Title: {titulo}\n\nDescription: {descricao}"),
                 metadata={"source": doc.metadata.get("arquivo_origem", ""), "title": titulo},
             )
         )

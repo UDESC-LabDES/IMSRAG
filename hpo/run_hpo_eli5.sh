@@ -15,6 +15,11 @@
 
 set -u
 
+# O HPO importa GraphState_full.py, prompts.py e extract_functions.py da raiz do
+# repositório, um nível acima desta pasta. Sem isso no PYTHONPATH, o import falha.
+RAIZ_REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export PYTHONPATH="$RAIZ_REPO${PYTHONPATH:+:$PYTHONPATH}"
+
 # ------------------------------- parâmetros -----------------------------------
 DIR_DADOS="${DIR_DADOS:-data/eli5}"
 DEV="$DIR_DADOS/eli5-dev-kilt.jsonl"
@@ -159,7 +164,7 @@ for METRICA in $METRICAS; do
             --grading-num-ctx "$GRADING_NUM_CTX" --grading-timeout "$GRADING_TIMEOUT" \
             --timeout-geracao "$TIMEOUT_GERACAO" --retentativas-questao "$RETENTATIVAS" \
             --sub-queries "$SUB_QUERIES" --reasoning "$REASONING" \
-            --prompts eli5 --validar "$VALIDAR" \
+            --prompts projeto --validar "$VALIDAR" \
             --limites $LIMITES \
             --saida-dir "$SAIDA" $EXTRA \
             > "$SAIDA/hpo_full.txt" 2>&1 \

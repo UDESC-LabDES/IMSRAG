@@ -7,11 +7,14 @@
 # Etapas puláveis: PULAR_DOWNLOAD=1 PULAR_CORPUS=1 PULAR_INDICE=1 PULAR_HPO=1
 # Outras: RETOMAR=1, CONFIRMA=1, METRICAS="rougel"
 #
-# Métricas: protocolo do KILT para o ELI5 (kilt/eval_downstream.py):
+# Métricas: por padrão, cada estágio tem a sua (METRICA_POR_ESTAGIO):
+#   f1_contexto  F1 entre as páginas entregues ao gerador e as páginas-ouro
+#   bertscore    F1 do BERTScore (roberta-large), máximo sobre as referências
+# Protocolo do KILT para o ELI5 (kilt/eval_downstream.py), gravado sempre:
 #   rougel  ROUGE-L, sem normalização, máximo sobre as respostas de referência
 #   f1      F1 de tokens com normalização SQuAD, máximo sobre as referências
-# R-precision e KILT-RL (ROUGE-L só quando a recuperação acertou as páginas)
-# são gravados em toda avaliação, mas não guiam a busca.
+# R-precision, KILT-RL e KILT-F1 (só quando a recuperação acertou as páginas)
+# também são gravados em toda avaliação. Recusa vale 0 em todas.
 
 set -u
 
@@ -70,7 +73,13 @@ MIN_QUESTAO="${MIN_QUESTAO:-1.5}"
 # trials onde nada muda. Reveja se trocar o embedding ou o corpus.
 LIMITES="${LIMITES:-threshold_similarity=0.65,0.85}"
 
-METRICAS="${METRICAS:-rougel f1}"
+# Cada estágio é julgado pelo que controla: limiares e topk pelo F1 de contexto
+# (páginas certas entregues ao gerador), llm pelo BERTScore. "por_estagio" faz uma
+# rodada com METRICA_POR_ESTAGIO; METRICAS="rougel f1" reproduz a rodada antiga
+# (uma rodada completa por métrica, com --metrica).
+METRICAS="${METRICAS:-por_estagio}"
+METRICA_POR_ESTAGIO="${METRICA_POR_ESTAGIO:-limiares=f1_contexto,topk=f1_contexto,llm=bertscore}"
+BERTSCORE_DEVICE="${BERTSCORE_DEVICE:-cpu}"   # CPU: não disputa a GPU com o Ollama
 
 DATA="${DATA:-$(date +%Y%m%d)}"   # para retomar outro dia: DATA=<data do início>
 BASE_SAIDA="logs_hpo_eli5/$DATA"
@@ -83,7 +92,7 @@ esac
 FAISS="${FAISS:-bd/faiss_eli5_corpus_${NOME_EMB}_chunk${CHUNK_SIZE}o${CHUNK_OVERLAP}}"
 
 echo "=== HPO ELI5 $DATA | emb=$EMB ($NOME_EMB) | pool=$POOL_HPO | busca=$SUBAMOSTRA ==="
-echo "    métricas:  $METRICAS (protocolo KILT; uma rodada completa por métrica)"
+echo "    métricas:  $METRICAS (uma rodada completa por item; por_estagio = $METRICA_POR_ESTAGIO)"
 echo "    busca:     $OTIMIZADOR — limiares ($TRIALS_LIMIARES) -> topk ($TRIALS_TOPK) -> llm ($TRIALS_LLM)"
 echo "    review:    $([ "$REVIEW" = "1" ] && echo "ligado (RAGAS, qwen3.5:9b)" || echo desligado)"
 echo "    grading:   corte de aprovação otimizado no estágio limiares (partida ${GRADING_APROVACAO:-0.6})"
@@ -153,13 +162,19 @@ for METRICA in $METRICAS; do
         [ "${RETOMAR:-0}" = "1" ] && EXTRA="--retomar"
         [ "$REVIEW" = "1" ] && EXTRA="$EXTRA --review"
         [ -n "$GRADING_APROVACAO" ] && EXTRA="$EXTRA --grading-aprovacao $GRADING_APROVACAO"
+        if [ "$METRICA" = "por_estagio" ]; then
+            ARG_METRICA="--metrica-por-estagio $METRICA_POR_ESTAGIO"
+        else
+            ARG_METRICA="--metrica $METRICA"
+        fi
         python3 hpo_rag_full.py \
             --dataset eli5 --eli5 "$DEV" \
             --emb "$EMB" --faiss-path "$FAISS" --modelo "$MODELO" \
             --amostra "$POOL_HPO" --subamostra "$SUBAMOSTRA" \
             --otimizador "$OTIMIZADOR" \
             --trials "limiares=$TRIALS_LIMIARES" "topk=$TRIALS_TOPK" "llm=$TRIALS_LLM" \
-            --metrica "$METRICA" --margem "$MARGEM" --confirmar "$CONFIRMAR" \
+            $ARG_METRICA --bertscore-device "$BERTSCORE_DEVICE" \
+            --margem "$MARGEM" --confirmar "$CONFIRMAR" \
             --grading-votos "$GRADING_VOTOS" --grading-workers "$GRADING_WORKERS" \
             --grading-num-ctx "$GRADING_NUM_CTX" --grading-timeout "$GRADING_TIMEOUT" \
             --timeout-geracao "$TIMEOUT_GERACAO" --retentativas-questao "$RETENTATIVAS" \

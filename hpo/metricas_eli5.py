@@ -178,7 +178,19 @@ def r_precision(recuperados: Sequence[str], conjuntos_ouro: Sequence[Sequence[st
 # ------------------------------------------------------------------------------
 # API
 # ------------------------------------------------------------------------------
-METRICA_PARA_CHAVE = {"rougel": "rouge_l", "f1": "f1", "kilt_rl": "kilt_rl"}
+# Nome da métrica na linha de comando -> chave no detalhe de cada pergunta.
+# bertscore é calculado por lote no fim da avaliação (metrica_bertscore.py) e as
+# de contexto, a partir das páginas entregues ao gerador (metricas_contexto.py).
+METRICA_PARA_CHAVE = {
+    "rougel": "rouge_l",
+    "f1": "f1",
+    "kilt_rl": "kilt_rl",
+    "kilt_f1": "kilt_f1",
+    "bertscore": "bertscore",
+    "f1_contexto": "f1_contexto",
+    "precisao_contexto": "precisao_contexto",
+    "recall_contexto": "recall_contexto",
+}
 
 
 def limpar_resposta(texto: str) -> str:
@@ -195,6 +207,7 @@ def avaliar_eli5(
     metrica: str = "rougel",
     recuperados: Optional[Sequence[str]] = None,
     conjuntos_ouro: Optional[Sequence[Sequence[str]]] = None,
+    recusa: bool = False,
 ) -> Dict[str, object]:
     resposta = limpar_resposta(resposta)
     refs = [r for r in referencias if r and r.strip()]
@@ -207,6 +220,12 @@ def avaliar_eli5(
     stem = _max(lambda p, g: _rouge(_stem(p), _stem(g))["rouge-1"], resposta, refs)
     s["rouge_1_stem"] = stem
     s["rouge_l_stem"] = _max(lambda p, g: _rouge(_stem(p), _stem(g))["rouge-l"], resposta, refs)
+    if recusa:
+        # A mensagem de recusa teria ROUGE e F1 maiores que zero contra as
+        # referências; recusar não é responder, então tudo vale 0. KILT-RL e
+        # KILT-F1, derivados destes, também zeram.
+        for chave in ("rouge_l", "f1", "rouge_1_stem", "rouge_l_stem"):
+            s[chave] = 0.0
 
     rp = r_precision(recuperados or [], conjuntos_ouro or [])
     s["r_precision"] = rp

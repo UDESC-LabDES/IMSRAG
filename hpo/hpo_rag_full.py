@@ -126,8 +126,10 @@ from espaco_busca import (  # noqa: E402
     PARAMETROS_BASE,
     SEQUENCIA_PARAMETROS,
     eh_inteiro,
+    estagio_de,
 )
 from grading_paralelo import CacheNotas, ConfigGrading, GradingParalelo  # noqa: E402
+from metrica_bertscore import AvaliadorBERTScore  # noqa: E402
 
 _CACHE_VECTORSTORE: Dict[str, FAISS] = {}
 
@@ -431,6 +433,8 @@ class ExecutorRAG:
         reasoning: Optional[bool] = False,
         modo_sub_queries: str = "tres",
         prefixo_e5: str = "",
+        metrica_por_estagio: Optional[Dict[str, str]] = None,
+        bertscore: Optional[Any] = None,
     ):
         self.faiss_path = faiss_path
         self.emb_switch = emb_switch
@@ -438,6 +442,12 @@ class ExecutorRAG:
         self.modelo_gerador = MODELO_GERADOR[modelo]
         self.modelo_avaliador = MODELO_AVALIADOR
         self.metrica = metrica
+        # Métrica que guia cada estágio. Com --metrica (rodada antiga), todos os
+        # estágios usam a mesma.
+        self.metrica_por_estagio = metrica_por_estagio or {
+            nome: metrica for nome, _ in ESTAGIOS}
+        # AvaliadorBERTScore (só ELI5), carregado uma vez e reaproveitado
+        self.bertscore = bertscore
         self.dataset = dataset
         self.peso_f1 = peso_f1
         self.peso_juiz = peso_juiz
@@ -464,7 +474,45 @@ class ExecutorRAG:
             if grading is not None
             else None
         )
+        self._registro: Dict[str, Any] = {}
         self._verificar_indice()
+
+    def metrica_do_estagio(self, param_otimizado: Optional[str]) -> str:
+        """
+        Métrica que vale como `score` agora. `param_otimizado` é o estágio
+        (otimizador bayesiano) ou o parâmetro (genético). Fora da busca
+        (validação, pool), vale a do último estágio.
+        """
+        if param_otimizado in self.metrica_por_estagio:
+            return self.metrica_por_estagio[param_otimizado]
+        estagio = estagio_de(param_otimizado) if param_otimizado else None
+        if estagio in self.metrica_por_estagio:
+            return self.metrica_por_estagio[estagio]
+        return self.metrica_por_estagio[ESTAGIOS[-1][0]]
+
+    # ------------------------------------------------- registro por pergunta --
+    def _iniciar_registro(self) -> None:
+        self._registro = {"docs_ultima_geracao": None, "revisoes": []}
+
+    def _no_geracao(self, no):
+        """Guarda os documentos que o gerador recebeu (o T da resposta reprovada)."""
+        def gerar(state):
+            self._registro["docs_ultima_geracao"] = list(state.documents or [])
+            return no(state)
+        return gerar
+
+    def _aresta_review(self, aresta):
+        """Guarda o resultado de cada revisão: 'sim' aprova, o resto reprova."""
+        def decidir(state):
+            rota = aresta(state)
+            self._registro["revisoes"].append({
+                "estrategia": state.search_method,
+                "nota_cu": state.nota_cu,
+                "nota_ar": state.nota_ar,
+                "aprovada": rota == "sim",
+            })
+            return rota
+        return decidir
 
     # ---------------------------------------------------------------- infra --
     def cobertura_do_indice(self, itens: List[Dict]) -> None:
@@ -729,7 +777,8 @@ class ExecutorRAG:
         wf.add_node("reset_answer_field", reset_answer)
         wf.add_node("gen_response_fault", gen_answer_fault)
         wf.add_node("gen_subqueries", no_subqueries)
-        wf.add_node("gen_resp_without_hist", generate_answer_without_history, defer=True)
+        wf.add_node("gen_resp_without_hist",
+                    self._no_geracao(generate_answer_without_history), defer=True)
         wf.add_node("choice_gen", gen_choice_state, defer=True)
 
         wf.add_edge(START, "get_model")
@@ -759,7 +808,7 @@ class ExecutorRAG:
             wf.add_edge("gen_resp_without_hist", "review")
             wf.add_conditional_edges(
                 "review",
-                decidir_review,
+                self._aresta_review(decidir_review),
                 {
                     "não": "gen_response_fault",
                     "MMR": "retrieve_docs_mmr",
@@ -785,6 +834,7 @@ class ExecutorRAG:
             "configurable": {"thread_id": str(uuid.uuid4())},
             "recursion_limit": 100,
         }
+        self._iniciar_registro()
         estado = app.invoke(
             {"question": pergunta, "model_id": self.modelo_gerador}, config
         )
@@ -793,11 +843,30 @@ class ExecutorRAG:
         # gen_answer_fault não marca o estado; o par "sem documentos + resposta
         # longa" é a assinatura dele, e é o que explica F1 0 com pipeline ok.
         veio_de_falha = bool(resposta) and not docs
+
+        recusa = bool(estado.get("recusa"))
+        # Reprovada pelo resultado observado da última revisão (reprovou e não
+        # houve recusa). Cobre o ramo else de gen_answer_fault e a saída direta
+        # para END que o grafo do repositório tem: a revisão reprova na RS1 ou
+        # RS2, a RS3 não aprova nenhum documento e a resposta reprovada sai sem
+        # passar por gen_answer_fault, com documents=[].
+        revisoes = self._registro.get("revisoes") or []
+        reprovada = bool(estado.get("reprovada")) or (
+            bool(revisoes) and not revisoes[-1]["aprovada"] and not recusa)
+        # T: documentos entregues ao gerador. Na resposta reprovada, os da
+        # última chamada ao gerador, que são os que produziram a resposta.
+        if recusa:
+            docs_entregues = []
+        elif reprovada:
+            docs_entregues = self._registro.get("docs_ultima_geracao") or []
+        else:
+            docs_entregues = docs
+
         # Documento sem título na metadata (a RS3 do repositório não gravava)
         # zeraria o recall dele; o título sai do texto e a contagem fica no log.
         titulos: List[str] = []
         docs_sem_titulo = 0
-        for d in docs:
+        for d in docs_entregues:
             titulo, da_metadata = titulo_do_documento(d)
             titulos.append(titulo)
             docs_sem_titulo += 0 if da_metadata else 1
@@ -805,7 +874,10 @@ class ExecutorRAG:
             "answer": resposta,
             "search_method": estado.get("search_method"),
             "n_docs": len(docs),
+            "n_docs_entregues": len(docs_entregues),
             "veio_de_falha": veio_de_falha,
+            "recusa": recusa,
+            "reprovada": reprovada,
             "titulos": titulos,
             "docs_sem_titulo": docs_sem_titulo,
         }
@@ -874,18 +946,25 @@ class ExecutorRAG:
     def avaliar(
         self, pergunta: str, resposta: str, ground_truth: str,
         item: Optional[Dict[str, Any]] = None, recuperados: Optional[List[str]] = None,
+        recusa: bool = False,
     ) -> Tuple[float, Dict[str, Any]]:
         if self.dataset == "eli5":
             # Protocolo do KILT: ROUGE-L e F1, máximo sobre as referências;
-            # R-precision e KILT-RL sobre as páginas recuperadas.
+            # R-precision e KILT-RL sobre as páginas recuperadas. Mais precisão,
+            # recall e F1 do contexto entregue ao gerador. O BERTScore vem
+            # depois, por lote, em criar_funcao_objetivo; o score também.
+            from metricas_contexto import metricas_contexto
             from metricas_eli5 import avaliar_eli5
 
             referencias = (item or {}).get("answers") or [ground_truth]
             detalhe = avaliar_eli5(
-                resposta, referencias, self.metrica,
+                resposta, referencias, self.metrica or "rougel",
                 recuperados=recuperados or [],
                 conjuntos_ouro=(item or {}).get("gold_sets") or [],
+                recusa=recusa,
             )
+            detalhe.update(metricas_contexto(
+                recuperados or [], (item or {}).get("supporting_titles") or [], recusa))
             return float(detalhe["score"]), detalhe
 
         detalhe: Dict[str, Any] = avaliar_hotpot(resposta, ground_truth)
@@ -908,6 +987,15 @@ class ExecutorRAG:
 # ------------------------------------------------------------------------------
 # 2. FUNÇÃO OBJETIVO
 # ------------------------------------------------------------------------------
+def _media_e_erro(valores: List[float]) -> Tuple[float, float]:
+    """Média e erro padrão da média (desvio populacional / raiz de n)."""
+    if not valores:
+        return 0.0, 0.0
+    media = statistics.fmean(valores)
+    desvio = statistics.pstdev(valores) if len(valores) > 1 else 0.0
+    return media, desvio / (len(valores) ** 0.5)
+
+
 def criar_funcao_objetivo(
     executor: ExecutorRAG,
     amostra: List[Dict],
@@ -922,20 +1010,29 @@ def criar_funcao_objetivo(
     `contexto` é um dicionário mutável que o otimizador atualiza com o parâmetro
     e a geração correntes; esses campos entram no JSONL e são o que permite ao
     plot_hpo.py reconstruir a varredura de cada hiperparâmetro sem adivinhação.
+
+    No ELI5, o `score` de cada pergunta é a métrica do estágio corrente
+    (executor.metrica_do_estagio). Todas as métricas continuam calculadas e
+    gravadas por pergunta e em média; resumo["metricas"] traz média e erro
+    padrão de cada uma, o que deixa o otimizador reaproveitar uma avaliação
+    num estágio que é julgado por outra métrica.
     """
+    from metricas_eli5 import METRICA_PARA_CHAVE, limpar_resposta
 
     def objetivo(params: Dict[str, Any]) -> Tuple[float, Dict[str, Any]]:
         inicio = time.perf_counter()
         executor.instalar_llm(params)
         app = executor.construir_grafo(params)
+        eli5 = getattr(executor, "dataset", "hotpot") == "eli5"
+        metrica = (executor.metrica_do_estagio((contexto or {}).get("param_otimizado"))
+                   if eli5 else executor.metrica)
 
-        scores: List[float] = []
-        ems: List[float] = []
-        f1s: List[float] = []
         erros: List[str] = []
-        recalls: List[float] = []
-        extras: Dict[str, List[float]] = {}
         registros: List[Dict[str, Any]] = []
+        # para o BERTScore, calculado por lote no fim
+        respostas: List[str] = []
+        referencias: List[List[str]] = []
+        zerar: List[bool] = []
 
         for item in amostra:
             tentativas = max(1, 1 + getattr(executor, "retentativas_questao", 0))
@@ -947,6 +1044,7 @@ def criar_funcao_objetivo(
                     score, detalhe = executor.avaliar(
                         item["question"], saida.get("answer", ""), item["answer"],
                         item=item, recuperados=saida.get("titulos") or [],
+                        recusa=bool(saida.get("recusa")),
                     )
                     break
                 except Exception as erro:
@@ -975,43 +1073,48 @@ def criar_funcao_objetivo(
                 encontrados = len(ouro & recuperados)
                 detalhe["recall_ouro"] = encontrados / len(ouro)
                 detalhe["ouro_encontrado"] = f"{encontrados}/{len(ouro)}"
-            recalls.append(detalhe.get("recall_ouro", 0.0))
 
-            for chave in ("rouge_l", "r_precision", "kilt_rl", "n_palavras"):
-                if detalhe.get(chave) is not None:
-                    extras.setdefault(chave, []).append(float(detalhe[chave]))
-            scores.append(score)
-            ems.append(detalhe.get("em", 0.0))
-            f1s.append(detalhe.get("f1", 0.0))
-            registros.append(
-                {
-                    "id": item["id"],
-                    "type": item["type"],
-                    "level": item["level"],
-                    "gold": item["answer"],
-                    "veio_de_falha": saida.get("veio_de_falha"),
-                    "search_method": saida.get("search_method"),
-                    "n_docs": saida.get("n_docs"),
-                    "docs_sem_titulo": saida.get("docs_sem_titulo"),
-                    **detalhe,
-                }
-            )
+            recusa = bool(saida.get("recusa"))
+            registro = {
+                "id": item["id"],
+                "type": item["type"],
+                "level": item["level"],
+                "gold": item["answer"],
+                "veio_de_falha": saida.get("veio_de_falha"),
+                "recusa": recusa,
+                "reprovada": bool(saida.get("reprovada")),
+                "search_method": saida.get("search_method"),
+                "n_docs": saida.get("n_docs"),
+                "n_docs_entregues": saida.get("n_docs_entregues"),
+                "docs_sem_titulo": saida.get("docs_sem_titulo"),
+                **detalhe,
+            }
+            if not eli5:
+                registro["score"] = score
+            registros.append(registro)
+            respostas.append(limpar_resposta(saida.get("answer", "")))
+            referencias.append(list(item.get("answers") or [item["answer"]]))
+            zerar.append(recusa or "erro" in detalhe)
+
+            marcas = (f"{' [RECUSA]' if recusa else ''}"
+                      f"{' [REPROVADA]' if saida.get('reprovada') else ''}")
             print(
                 (f"    {item['id']} [{item['type']}] "
                  f"pred='{detalhe.get('resposta_curta', '')[:90]}' "
                  f"rougeL={detalhe.get('rouge_l', 0):.3f} f1={detalhe.get('f1', 0):.3f} "
+                 f"f1ctx={detalhe.get('f1_contexto', 0):.3f} "
                  f"palavras={detalhe.get('n_palavras', 0)} "
                  f"rprec={detalhe.get('r_precision') if detalhe.get('r_precision') is not None else '-'} "
-                 if getattr(executor, "dataset", "hotpot") == "eli5" else
+                 if eli5 else
                  f"    {item['id']} [{item['type']}] gold='{item['answer']}' "
                  f"pred='{detalhe.get('resposta_curta', '')}' "
                  f"em={detalhe.get('em', 0):.0f} f1={detalhe.get('f1', 0):.3f} "
                  f"f1_completo={detalhe.get('f1_completo', 0):.3f} ")
                 +
                 f"ouro={detalhe.get('ouro_encontrado', '?')} "
-                f"docs={saida.get('n_docs')} via={saida.get('search_method')}"
-                f"{' [FALLBACK]' if saida.get('veio_de_falha') else ''} "
-                f"score={score:.4f}"
+                f"docs={saida.get('n_docs')} via={saida.get('search_method')}{marcas}"
+                f"{' [FALLBACK]' if saida.get('veio_de_falha') else ''}"
+                + ("" if eli5 else f" score={score:.4f}")
             )
             # F1 zero sem a resposta crua é indepurável: mostra o que o modelo
             # devolveu, para separar "sem documentos" de "formato errado".
@@ -1032,23 +1135,65 @@ def criar_funcao_objetivo(
                     "(use --continuar-com-erros para ignorar esta checagem)."
                 )
 
-        media = statistics.fmean(scores) if scores else 0.0
+        bertscore = getattr(executor, "bertscore", None) if eli5 else None
+        if bertscore is not None:
+            inicio_bs = time.perf_counter()
+            for registro, nota in zip(registros, bertscore.pontuar(respostas, referencias, zerar)):
+                registro.update(nota)
+            print(f"    BERTScore de {len(registros)} perguntas em "
+                  f"{time.perf_counter() - inicio_bs:.0f}s | truncadas: "
+                  f"{sum(r['bertscore_truncado_resposta'] for r in registros)} respostas, "
+                  f"{sum(r['bertscore_truncado_referencia'] for r in registros)} perguntas "
+                  "com referência acima do limite")
+
+        # Score de cada pergunta: a métrica do estágio corrente.
+        if eli5:
+            chave = METRICA_PARA_CHAVE[metrica]
+            for registro in registros:
+                valor = registro.get(chave)
+                registro["score"] = float(valor) if valor is not None else 0.0
+        scores = [registro["score"] for registro in registros]
+
+        media, erro_padrao = _media_e_erro(scores)
         desvio = statistics.pstdev(scores) if len(scores) > 1 else 0.0
         # erro padrão da média: é a régua para saber se uma diferença entre
         # indivíduos significa alguma coisa ou é ruído de amostragem
-        erro_padrao = desvio / (len(scores) ** 0.5) if scores else 0.0
+
+        # média e erro padrão de cada métrica selecionável, com o mesmo critério
+        # do score (pergunta sem valor conta 0)
+        metricas: Dict[str, Dict[str, float]] = {}
+        nomes = METRICA_PARA_CHAVE if eli5 else {metrica: "score"}
+        for nome, chave in nomes.items():
+            valores = [float(r[chave]) if r.get(chave) is not None else 0.0 for r in registros]
+            m, ep = _media_e_erro(valores)
+            metricas[nome] = {"media": m, "erro_padrao": ep}
+
+        extras: Dict[str, List[float]] = {}
+        for registro in registros:
+            for chave in ("rouge_l", "r_precision", "kilt_rl", "kilt_f1", "n_palavras",
+                          "bertscore", "precisao_contexto", "recall_contexto",
+                          "f1_contexto"):
+                if registro.get(chave) is not None:
+                    extras.setdefault(chave, []).append(float(registro[chave]))
+
         resumo = {
             "rotulo": rotulo,
             "param_otimizado": (contexto or {}).get("param_otimizado"),
             "geracao": (contexto or {}).get("geracao"),
+            "metrica_score": metrica,
             "score_medio": media,
             "desvio": desvio,
             "erro_padrao": erro_padrao,
-            "em_medio": statistics.fmean(ems) if ems else 0.0,
-            "f1_medio": statistics.fmean(f1s) if f1s else 0.0,
+            "em_medio": statistics.fmean([r.get("em", 0.0) for r in registros]) if registros else 0.0,
+            "f1_medio": statistics.fmean([r.get("f1", 0.0) for r in registros]) if registros else 0.0,
             "n_erros": len(erros),
-            "recall_ouro_medio": statistics.fmean(recalls) if recalls else 0.0,
+            "n_recusas": sum(1 for r in registros if r["recusa"]),
+            "n_reprovadas": sum(1 for r in registros if r["reprovada"]),
+            "recall_ouro_medio": (statistics.fmean([r.get("recall_ouro", 0.0) for r in registros])
+                                  if registros else 0.0),
             **{f"{k}_medio": statistics.fmean(v) for k, v in extras.items() if v},
+            "metricas": metricas,
+            "bertscore_config": bertscore.info() if bertscore is not None else None,
             "duracao_s": time.perf_counter() - inicio,
             "perguntas": registros,
         }
@@ -1064,12 +1209,16 @@ def criar_funcao_objetivo(
                 )
 
         print(
-            (f"    -> score={media:.4f} | ROUGE-L={resumo.get('rouge_l_medio', 0):.4f} "
+            (f"    -> score[{metrica}]={media:.4f} "
+             f"| F1ctx={resumo.get('f1_contexto_medio', 0):.4f} "
+             f"| BERTScore={resumo.get('bertscore_medio', 0):.4f} "
+             f"| ROUGE-L={resumo.get('rouge_l_medio', 0):.4f} "
              f"| F1={resumo['f1_medio']:.4f} "
              f"| R-prec={resumo.get('r_precision_medio', 0):.3f} "
              f"| KILT-RL={resumo.get('kilt_rl_medio', 0):.4f} "
              f"| palavras={resumo.get('n_palavras_medio', 0):.0f} "
-             if getattr(executor, "dataset", "hotpot") == "eli5" else
+             f"| recusas={resumo['n_recusas']} reprovadas={resumo['n_reprovadas']} "
+             if eli5 else
              f"    -> score={media:.4f} | EM={resumo['em_medio']:.4f} "
              f"| F1={resumo['f1_medio']:.4f} ")
             +
@@ -1349,6 +1498,7 @@ class OtimizadorEmEstagios:
         contexto: Optional[Dict[str, Any]] = None,
         margem: float = 1.0,
         objetivo_confirmacao=None,
+        metrica_por_estagio: Optional[Dict[str, str]] = None,
     ):
         self.objetivo = objetivo
         self.trials = trials
@@ -1357,6 +1507,9 @@ class OtimizadorEmEstagios:
         self.contexto = contexto if contexto is not None else {}
         self.margem = margem
         self.objetivo_confirmacao = objetivo_confirmacao
+        # Métrica que julga cada estágio; None = a mesma em todos (rodada antiga).
+        self.metrica_por_estagio = metrica_por_estagio or {}
+        self._metrica: Optional[str] = None
 
         self.estagios = [
             (nome, params) for nome, params in ESTAGIOS
@@ -1366,7 +1519,7 @@ class OtimizadorEmEstagios:
         self.concluidos: List[str] = []
         self.decisoes: List[Dict[str, Any]] = []
         self.historico: List[Dict[str, Any]] = []
-        self._cache: Dict[str, Dict[str, float]] = {}
+        self._cache: Dict[str, Dict[str, Any]] = {}
 
     # ----------------------------------------------------------- utilitários --
     def _chave(self, params: Dict[str, Any]) -> str:
@@ -1376,15 +1529,41 @@ class OtimizadorEmEstagios:
             sort_keys=True,
         )
 
+    def _uma_metrica_so(self) -> bool:
+        return len(set(self.metrica_por_estagio.values())) <= 1
+
+    def _score_na_metrica(self, registro: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+        """
+        (score, erro padrão) de uma avaliação já feita, na métrica do estágio
+        corrente; None se ela não foi medida nessa métrica. Serve para o cache
+        (chaves score/metrica) e para o histórico (score_medio/metrica_score).
+        Sem isso, o warm-start do estágio llm, que repete os parâmetros do
+        vencedor do topk, voltaria do cache com o F1 de contexto.
+        """
+        medida = (registro.get("metricas") or {}).get(self._metrica)
+        if medida is not None:
+            return float(medida["media"]), float(medida.get("erro_padrao", 0.0))
+        metrica = registro.get("metrica_score", registro.get("metrica"))
+        score = registro.get("score_medio", registro.get("score"))
+        if score is None:
+            return None
+        if metrica == self._metrica or (metrica is None and self._uma_metrica_so()):
+            return float(score), float(registro.get("erro_padrao", 0.0))
+        return None
+
     def _avaliar(self, params: Dict[str, Any]) -> Tuple[float, float]:
         chave = self._chave(params)
         if chave in self._cache:
-            registro = self._cache[chave]
-            print(f"    (cache) score={registro['score']:.4f}")
-            return registro["score"], registro.get("erro_padrao", 0.0)
+            em_cache = self._score_na_metrica(self._cache[chave])
+            if em_cache is not None:
+                print(f"    (cache) score[{self._metrica}]={em_cache[0]:.4f}")
+                return em_cache
+            print(f"    (cache sem a métrica {self._metrica}: avaliando de novo)")
         score, resumo = self.objetivo(params)
         erro_padrao = resumo.get("erro_padrao", 0.0)
-        self._cache[chave] = {"score": score, "erro_padrao": erro_padrao}
+        self._cache[chave] = {"score": score, "erro_padrao": erro_padrao,
+                              "metrica": resumo.get("metrica_score"),
+                              "metricas": resumo.get("metricas") or {}}
         self.historico.append({"params": dict(params), **resumo})
         self._salvar()
         return score, erro_padrao
@@ -1424,8 +1603,10 @@ class OtimizadorEmEstagios:
     # -------------------------------------------------------------- núcleo ---
     def otimizar_estagio(self, nome: str, nomes_params: List[str]) -> None:
         n_trials = int(self.trials.get(nome, 24))
+        self._metrica = self.metrica_por_estagio.get(nome)
         print(f"\n{'='*70}\nEstágio '{nome}': {', '.join(nomes_params)}\n"
-              f"Otimização bayesiana conjunta, {n_trials} avaliações\n{'='*70}")
+              f"Otimização bayesiana conjunta, {n_trials} avaliações"
+              f"{f', julgada por {self._metrica}' if self._metrica else ''}\n{'='*70}")
 
         espaco = Espaco(
             nomes_params,
@@ -1440,11 +1621,11 @@ class OtimizadorEmEstagios:
                            if k not in nomes_params}
         for registro in self.historico:
             params = registro.get("params") or {}
-            if all(params.get(k) == v for k, v in congelados_fora.items()) and \
+            medida = self._score_na_metrica(registro)
+            if medida is not None and \
+                    all(params.get(k) == v for k, v in congelados_fora.items()) and \
                     all(k in params for k in nomes_params):
-                bo.registrar({k: params[k] for k in nomes_params},
-                             registro.get("score_medio", 0.0),
-                             registro.get("erro_padrao", 0.0))
+                bo.registrar({k: params[k] for k in nomes_params}, *medida)
         if bo.X:
             print(f"[i] {len(bo.X)} observação(ões) deste estágio vieram do checkpoint.")
 
@@ -1474,6 +1655,7 @@ class OtimizadorEmEstagios:
 
         decisao = {
             "estagio": nome,
+            "metrica": self._metrica,
             "valores_producao": valores_producao,
             "melhor_na_busca": melhor_valores,
             "score_busca": melhor_score,
@@ -1526,6 +1708,49 @@ class OtimizadorEmEstagios:
 # ------------------------------------------------------------------------------
 # 4. LAÇO PRINCIPAL
 # ------------------------------------------------------------------------------
+METRICAS_HOTPOT = ("f1", "em", "juiz", "hibrido")
+METRICAS_ELI5 = ("rougel", "kilt_rl", "kilt_f1", "bertscore", "f1_contexto",
+                 "precisao_contexto", "recall_contexto")   # mais "f1"
+# Cada estágio julgado pelo que controla: os limiares e o top-k decidem quais
+# páginas chegam ao gerador (F1 de contexto); o LLM decide o texto (BERTScore).
+METRICA_POR_ESTAGIO_ELI5 = "limiares=f1_contexto,topk=f1_contexto,llm=bertscore"
+
+
+def resolver_metricas(args) -> Dict[str, str]:
+    """
+    {estágio: métrica} a partir de --metrica / --metrica-por-estagio.
+    --metrica sozinha vale para todos os estágios, como na rodada antiga.
+    """
+    estagios = [nome for nome, _ in ESTAGIOS]
+    validas = {"hotpot": METRICAS_HOTPOT, "eli5": ("f1",) + METRICAS_ELI5}[args.dataset]
+    if args.metrica and args.metrica_por_estagio:
+        raise SystemExit("Use --metrica ou --metrica-por-estagio, não os dois.")
+    if args.metrica:
+        mapa = {nome: args.metrica for nome in estagios}
+    elif args.metrica_por_estagio or args.dataset == "eli5":
+        texto = args.metrica_por_estagio or METRICA_POR_ESTAGIO_ELI5
+        mapa = {}
+        for par in texto.split(","):
+            if "=" not in par:
+                raise SystemExit(f"--metrica-por-estagio espera ESTAGIO=METRICA, recebi '{par}'.")
+            nome, metrica = (x.strip() for x in par.split("=", 1))
+            if nome not in estagios:
+                raise SystemExit(f"Estágio '{nome}' não existe. Disponíveis: {', '.join(estagios)}.")
+            mapa[nome] = metrica
+        faltando = [nome for nome in estagios if nome not in mapa]
+        if faltando:
+            raise SystemExit(f"--metrica-por-estagio sem métrica para: {', '.join(faltando)}.")
+    else:
+        mapa = {nome: "f1" for nome in estagios}
+    invalidas = sorted({m for m in mapa.values() if m not in validas})
+    if invalidas:
+        raise SystemExit(f"Métrica(s) {', '.join(invalidas)} não se aplicam a {args.dataset}. "
+                         f"Válidas: {', '.join(validas)}.")
+    if args.dataset == "hotpot" and len(set(mapa.values())) > 1:
+        raise SystemExit("No HotpotQA, use uma métrica só (--metrica).")
+    return mapa
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="HPO do RAG do projeto avaliado no HotpotQA (split de treino)"
@@ -1557,9 +1782,19 @@ def parse_args() -> argparse.Namespace:
                    help="No fim, roda base e otimizado no pool inteiro (custa 2x|pool|)")
     p.add_argument("--pop", type=int, default=8, help="Tamanho da população")
     p.add_argument("--geracoes", type=int, default=4, help="Gerações por parâmetro")
-    p.add_argument("--metrica", choices=("f1", "em", "juiz", "hibrido", "rougel", "kilt_rl"),
-                   default="f1",
-                   help="f1/em = métricas oficiais do HotpotQA; juiz = qwen3.5:9b")
+    p.add_argument("--metrica", choices=METRICAS_HOTPOT + METRICAS_ELI5, default=None,
+                   help="Uma métrica para a busca inteira (reproduz a rodada antiga). "
+                        "f1/em = métricas oficiais do HotpotQA; juiz = qwen3.5:9b. "
+                        "Padrão: f1 no HotpotQA; no ELI5, vale --metrica-por-estagio")
+    p.add_argument("--metrica-por-estagio", default=None, metavar="ESTAGIO=METRICA,...",
+                   help="Métrica que julga cada estágio, ex.: "
+                        f"{METRICA_POR_ESTAGIO_ELI5} (padrão com --dataset eli5). "
+                        "O score de cada pergunta, a margem e a confirmação usam a "
+                        "métrica do estágio corrente; todas as métricas continuam "
+                        "gravadas")
+    p.add_argument("--bertscore-device", default="cpu",
+                   help="Dispositivo do BERTScore (ELI5). CPU por padrão, para não "
+                        "disputar a GPU com o Ollama")
     p.add_argument("--peso-f1", type=float, default=0.7)
     p.add_argument("--peso-juiz", type=float, default=0.3)
     p.add_argument("--repeticoes-juiz", type=int, default=1)
@@ -1762,11 +1997,14 @@ def main() -> None:
 
     if args.prompts == "auto":
         args.prompts = "eli5" if args.dataset == "eli5" else "hotpot"
-    metricas_validas = {"hotpot": ("f1", "em", "juiz", "hibrido"),
-                        "eli5": ("rougel", "f1", "kilt_rl")}[args.dataset]
-    if args.metrica not in metricas_validas:
-        raise SystemExit(f"--metrica {args.metrica} não se aplica a {args.dataset}. "
-                         f"Válidas: {', '.join(metricas_validas)}.")
+    metrica_por_estagio = resolver_metricas(args)
+    if len(set(metrica_por_estagio.values())) == 1:
+        args.metrica = next(iter(metrica_por_estagio.values()))
+    elif args.otimizador == "genetico":
+        raise SystemExit("--otimizador genetico só aceita uma métrica para a busca "
+                         "inteira; use --metrica.")
+    print(f"[i] Métrica por estágio: "
+          + ", ".join(f"{e}={m}" for e, m in metrica_por_estagio.items()))
 
     if args.dataset == "eli5":
         import dataset_longform as dl
@@ -1863,6 +2101,9 @@ def main() -> None:
         reasoning={"off": False, "on": True, "padrao": None}[args.reasoning],
         modo_sub_queries=args.sub_queries,
         prefixo_e5=args.prefixo_e5,
+        metrica_por_estagio=metrica_por_estagio,
+        bertscore=(AvaliadorBERTScore(device=args.bertscore_device)
+                   if args.dataset == "eli5" else None),
         grading=None if args.grading_original else ConfigGrading(
             modelo=args.grading_modelo,
             votos=args.grading_votos,
@@ -1951,6 +2192,7 @@ def main() -> None:
             contexto=contexto_log,
             margem=args.margem,
             objetivo_confirmacao=objetivo_conf,
+            metrica_por_estagio=metrica_por_estagio,
         )
     else:
         otimizador = OtimizadorSequencialWarmStart(
@@ -2021,14 +2263,19 @@ def main() -> None:
         score_otim, resumo_otim = objetivo_val(dict(melhores))
         validacao["holdout"] = {
             "n": len(holdout),
+            "metrica_score": resumo_base.get("metrica_score"),
             "base": {k: resumo_base[k] for k in ("score_medio", "em_medio", "f1_medio")},
             "otimizado": {k: resumo_otim[k] for k in ("score_medio", "em_medio", "f1_medio")},
+            "metricas_base": resumo_base.get("metricas"),
+            "metricas_otimizado": resumo_otim.get("metricas"),
             "delta_score": score_otim - score_base,
         }
 
     resultado = {
         "melhores_parametros": melhores,
         "decisoes": otimizador.decisoes,
+        "metrica_por_estagio": metrica_por_estagio,
+        "bertscore": executor.bertscore.info() if executor.bertscore is not None else None,
         "parametros_base": PARAMETROS_BASE,
         "config": vars(args),
         "faiss_path": executor.faiss_path,

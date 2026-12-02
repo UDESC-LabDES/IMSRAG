@@ -159,6 +159,9 @@ class GraphState(BaseModel):
     docs_avaliados: List[Tuple[Document, float]] = Field(default_factory=list)
     # True quando nenhum documento foi aprovado e a resposta é MENSAGEM_RECUSA
     recusa: bool = False
+    # True quando a revisão reprovou a resposta em todos os degraus e ela foi
+    # entregue mesmo assim (ramo else de gen_answer_fault)
+    reprovada: bool = False
 
 
 
@@ -1199,6 +1202,7 @@ def decide_to_generate(state: GraphState) -> str:
 @monitor_recursos
 def gen_answer_fault(state: GraphState):
     recusa = False
+    reprovada = False
     if state.answer=="":
         # Nenhum documento aprovado e nenhuma resposta gerada: recusa com a
         # mensagem fixa, sem chamar o LLM. Antes, PROMPT_ANSWER_FAULT fazia o
@@ -1207,11 +1211,15 @@ def gen_answer_fault(state: GraphState):
         nw_sm = state.search_method
         recusa = True
     else:
+        # A revisão reprovou a resposta em todos os degraus: ela continua sendo
+        # entregue, mas marcada.
         fResp = state.answer
         nw_sm = "Falha"
+        reprovada = True
     new_history = state.chat_history
     new_history.append(AIMessage(fResp))
-    return {"answer": fResp, "chat_history": new_history, "search_method": nw_sm, "recusa": recusa}
+    return {"answer": fResp, "chat_history": new_history, "search_method": nw_sm,
+            "recusa": recusa, "reprovada": reprovada}
 
 
 @monitor_recursos
